@@ -2,7 +2,7 @@
 //! (a VK account alone brings hundreds of playlists).
 
 use crate::LibItem;
-use drx_app::{App, LibraryEntry, LibraryKind};
+use drx_app::{App, LibraryEntry, LibraryGroup, LibraryKind};
 use slint::{Model, ModelNotify, ModelTracker, SharedString};
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -62,7 +62,7 @@ impl Model for LazyLibrary {
 
     fn row_data(&self, row: usize) -> Option<LibItem> {
         let e = self.entries.borrow().get(row).cloned()?;
-        let is_artist = e.kind == LibraryKind::Artist;
+        let is_artist = e.group == LibraryGroup::Artists;
         let radius = if is_artist {
             crate::ROW_COVER as f32 / 2.0
         } else {
@@ -81,6 +81,11 @@ impl Model for LazyLibrary {
             title: e.title.into(),
             subtitle: e.subtitle.into(),
             kind: SharedString::from(kind_name(e.kind)),
+            artwork_kind: match e.group {
+                LibraryGroup::Artists => "artist",
+                LibraryGroup::Liked if e.kind != LibraryKind::Top => "liked",
+                _ => kind_name(e.kind),
+            }.into(),
             thumb: e.thumbnail.clone().unwrap_or_default().into(),
             id: e.id.into(),
             has_cover: cover.is_some(),

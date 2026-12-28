@@ -416,6 +416,7 @@ export struct QueueItem {
 }
 
 export struct LibItem {
+    artwork-kind: string,
     title: string,
     subtitle: string,
     kind: string, // liked | playlist | album | artist | remote
@@ -1134,6 +1135,7 @@ component LibraryPanel inherits VerticalLayout {
         padding-right: 4px;
         ListView {
             for item in root.items: Rectangle {
+                property <string> artwork: item.artwork-kind == "" ? item.kind : item.artwork-kind;
                 height: Grid.row;
                 border-radius: Grid.item-radius;
                 background: item.id == root.selected-id ? Theme.fill-hover : (ta.has-hover ? Theme.fill : transparent);
@@ -1146,10 +1148,10 @@ component LibraryPanel inherits VerticalLayout {
                             size: 48px;
                             source: item.cover;
                             has-source: item.has-cover;
-                            placeholder: item.kind == "liked" ? Icons.heart-filled : (item.kind == "top" ? Icons.chart : (item.kind == "artist" ? Icons.user-circle : Icons.music));
-                            placeholder-color: item.kind == "liked" || item.kind == "top" ? Theme.on-accent : Theme.mute;
-                            placeholder-bg: item.kind == "liked" || item.kind == "top" ? Theme.accent : Theme.fill-hover;
-                            radius: item.kind == "artist" ? 24px : Grid.row-cover-radius;
+                            placeholder: artwork == "liked" ? Icons.heart-filled : (artwork == "top" ? Icons.chart : (artwork == "artist" ? Icons.user-circle : Icons.music));
+                            placeholder-color: artwork == "liked" || artwork == "top" ? Theme.on-accent : Theme.mute;
+                            placeholder-bg: artwork == "liked" || artwork == "top" ? Theme.accent : Theme.fill-hover;
+                            radius: artwork == "artist" ? 24px : Grid.row-cover-radius;
                         }
                     }
                     VerticalLayout {

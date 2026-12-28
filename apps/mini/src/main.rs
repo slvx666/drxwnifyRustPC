@@ -1185,6 +1185,7 @@ fn main() {
         // The list's own title and subtitle, so screenshots look real.
         let item = match found {
             Some(e) => LibItem {
+                artwork_kind: Default::default(),
                 title: e.title.clone().into(),
                 subtitle: e.subtitle.clone().into(),
                 kind: lazy_library::kind_name(e.kind).into(),
@@ -1195,6 +1196,7 @@ fn main() {
                 downloaded: false,
             },
             None => LibItem {
+                artwork_kind: Default::default(),
                 title: demo.clone().into(),
                 subtitle: "".into(),
                 kind: "remote".into(),

@@ -796,7 +796,8 @@ fn record_header_recent(app: &App, h: &ListHeader) {
         id,
         title: title.to_string(),
         subtitle,
-        thumbnail: h.image.clone().filter(|s| !s.is_empty()),
+        thumbnail: h.image.clone().filter(|s| !s.is_empty())
+            .or_else(|| page.image.clone().filter(|s| !s.is_empty())),
         remote,
         last_ms: 0,
     });
