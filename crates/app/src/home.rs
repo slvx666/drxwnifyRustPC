@@ -475,7 +475,7 @@ impl App {
     }
 
     /// An artist page from its catalog (Spotify without a session works for public data).
-    async fn catalog_artist(&self, id: &str) -> Option<ArtistPage> {
+    pub(crate) async fn catalog_artist(&self, id: &str) -> Option<ArtistPage> {
         match Source::of_id(id) {
             Source::Yandex => self.yandex()?.artist(id).await.ok(),
             Source::Vk => self.vk()?.artist(id).await.ok().map(|(p, _)| p),

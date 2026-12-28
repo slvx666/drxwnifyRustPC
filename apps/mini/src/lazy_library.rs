@@ -5,7 +5,15 @@ use crate::LibItem;
 use drx_app::{App, LibraryEntry, LibraryGroup, LibraryKind};
 use slint::{Model, ModelNotify, ModelTracker, SharedString};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+enum Photo {
+    Loading,
+    Ready(String),
+    RetryAt(Instant),
+}
 
 pub struct LazyLibrary {
     app: App,
@@ -14,11 +22,15 @@ pub struct LazyLibrary {
     missing: RefCell<HashSet<usize>>,
     notify: ModelNotify,
     pins: RefCell<Vec<String>>,
+    photos: RefCell<HashMap<String, Photo>>,
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl LazyLibrary {
     pub fn new(app: App) -> Self {
         Self {
+            photos: RefCell::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(3)),
             pins: RefCell::new(
                 std::fs::read(app.profile().root().join("mini-pins.json"))
                     .ok()
@@ -30,6 +42,51 @@ impl LazyLibrary {
             missing: RefCell::default(),
             notify: ModelNotify::default(),
         }
+    }
+
+    fn artist_photo(&self, entry: &LibraryEntry) -> Option<String> {
+        let mut photos = self.photos.borrow_mut();
+        match photos.get(&entry.id) {
+            Some(Photo::Ready(url)) => return Some(url.clone()),
+            Some(Photo::Loading) => return None,
+            Some(Photo::RetryAt(t)) if *t > Instant::now() => return None,
+            _ => {}
+        }
+        let (id, name) = (entry.id.clone(), entry.title.clone());
+        photos.insert(id.clone(), Photo::Loading);
+        let (app, slots) = (self.app.clone(), self.slots.clone());
+        self.app.runtime().spawn(async move {
+            let Ok(_permit) = slots.acquire().await else {
+                return;
+            };
+            let url = tokio::time::timeout(
+                Duration::from_secs(15),
+                app.library_artist_photo(&id, &name),
+            )
+            .await
+            .ok()
+            .flatten();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(model) = crate::LIBRARY.with_borrow(|slot| slot.clone()) else {
+                    return;
+                };
+                let result = match url {
+                    Some(url) => Photo::Ready(url),
+                    None => Photo::RetryAt(Instant::now() + Duration::from_secs(60)),
+                };
+                model.photos.borrow_mut().insert(id.clone(), result);
+                // Filtering, sorting and pinning can all change the row during a lookup.
+                let row = model
+                    .entries
+                    .borrow()
+                    .iter()
+                    .position(|e| e.group == LibraryGroup::Artists && e.id == id);
+                if let Some(row) = row {
+                    model.notify.row_changed(row);
+                }
+            });
+        });
+        None
     }
 
     pub fn toggle_pin(&self, key: String) -> std::io::Result<()> {
@@ -92,8 +149,18 @@ impl Model for LazyLibrary {
     }
 
     fn row_data(&self, row: usize) -> Option<LibItem> {
-        let e = self.entries.borrow().get(row).cloned()?;
+        let mut e = self.entries.borrow().get(row).cloned()?;
         let is_artist = e.group == LibraryGroup::Artists;
+        if is_artist
+            && e.thumbnail
+                .as_deref()
+                .is_none_or(|url| url.trim().is_empty())
+        {
+            e.thumbnail = self.artist_photo(&e);
+            if e.thumbnail.is_some() {
+                self.entries.borrow_mut()[row].thumbnail = e.thumbnail.clone();
+            }
+        }
         let radius = if is_artist {
             crate::ROW_COVER as f32 / 2.0
         } else {

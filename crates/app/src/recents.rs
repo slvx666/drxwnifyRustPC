@@ -253,7 +253,97 @@ fn upsert_entry(list: &mut Vec<RecentEntry>, mut incoming: RecentEntry, now_ms: 
     true
 }
 
+// Do not reorder recents or resurrect a removed artist when a lookup finishes.
+fn fill_photo(list: &mut [RecentEntry], id: &str, url: &str) -> bool {
+    let Some(row) = list
+        .iter_mut()
+        .find(|e| e.kind == RecentKind::Artist && e.id == id)
+    else {
+        return false;
+    };
+    if url.trim().is_empty()
+        || row
+            .thumbnail
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    row.thumbnail = Some(url.to_owned());
+    true
+}
+
 impl App {
+    pub async fn library_artist_photo(&self, id: &str, name: &str) -> Option<String> {
+        let raw = raw_id(id);
+        let db_id = raw.to_owned();
+        let cached = self
+            .store()
+            .call(move |c| {
+                let url: Option<String> = c
+                    .query_row(
+                        "SELECT thumbnailUrl FROM artist
+                 WHERE (id = ?1 OR id = 'SP_' || ?1 OR spotifyId = ?1)
+                   AND length(trim(thumbnailUrl)) > 0 LIMIT 1",
+                        [&db_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                Ok(url)
+            })
+            .await
+            .ok()
+            .flatten();
+        let photo = if let Some(url) = cached {
+            url
+        } else if raw.starts_with("UC") {
+            self.yt().browse(raw, None).await.ok()?.thumbnail?
+        } else {
+            let cid = crate::home::catalog_id_of(raw);
+            let direct = if let Some(cid) = cid.as_deref() {
+                self.catalog_artist(cid)
+                    .await
+                    .and_then(|page| best_image(&page.images, 160).map(|i| i.url.clone()))
+            } else {
+                None
+            };
+            if let Some(url) = direct.filter(|s| !s.is_empty()) {
+                url
+            } else {
+                let found = self
+                    .spotify_or_public()
+                    .search_artists(name, 6)
+                    .await
+                    .ok()?;
+                let artist = found.iter().find(|a| match cid.as_deref() {
+                    Some(id) if !id.starts_with("ym_") => a.id == id,
+                    _ => a.name.trim().eq_ignore_ascii_case(name.trim()),
+                })?;
+                best_image(&artist.images, 160)?.url.clone()
+            }
+        };
+        if photo.trim().is_empty() {
+            return None;
+        }
+        let app = self.clone();
+        let (key, url) = (id.to_owned(), photo.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            let recent = &app.inner.recents;
+            let _io = recent.io_lock.lock().expect("recents io");
+            let mut guard = recent.entries.lock().expect("recents");
+            let Some(list) = guard.as_mut() else { return };
+            if fill_photo(list, &key, &url) {
+                let snapshot = list.clone();
+                drop(guard);
+                if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+                    let _ = drx_core::paths::write_atomic(&recent.path, &bytes);
+                }
+            }
+        })
+        .await;
+        Some(photo)
+    }
+
     /// Appends recent album/EP/artist entries that are not already present in `entries` (saved or remote).
     pub(crate) async fn merge_recent_entries(&self, entries: &mut Vec<LibraryEntry>) {
         let recents = self.inner.recents.load().await;
@@ -273,6 +363,9 @@ impl App {
                 .iter_mut()
                 .find(|row| row.group == entry.group() && key_of(row.group, &row.id) == key)
             {
+                if row.thumbnail.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    row.thumbnail = entry.thumbnail;
+                }
                 row.updated_ms = row.updated_ms.max(entry.last_ms);
                 row.added_ms = row.added_ms.max(entry.last_ms);
             }
@@ -362,6 +455,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_updates_only_the_matching_artist_without_reordering() {
+        let mut list = ["ar:first", "ar:second"].map(|id| RecentEntry {
+            kind: RecentKind::Artist,
+            id: id.into(),
+            title: id.into(),
+            subtitle: String::new(),
+            thumbnail: None,
+            remote: true,
+            last_ms: 123,
+        });
+        assert!(fill_photo(&mut list, "ar:second", "photo"));
+        assert!(!fill_photo(&mut list, "ar:second", "late"));
+        assert!(!fill_photo(&mut list, "ar:missing", "photo"));
+        assert_eq!(list[0].id, "ar:first");
+        assert_eq!(list[1].thumbnail.as_deref(), Some("photo"));
+        assert_eq!(list[1].last_ms, 123);
+    }
 
     #[test]
     fn upsert_dedupes_preserves_ep_and_moves_newest_first() {
