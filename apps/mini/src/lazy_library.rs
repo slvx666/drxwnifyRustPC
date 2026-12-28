@@ -13,11 +13,18 @@ pub struct LazyLibrary {
     /// Rows drawn without their cover yet; only these redraw when covers arrive (no flicker of the others).
     missing: RefCell<HashSet<usize>>,
     notify: ModelNotify,
+    pins: RefCell<Vec<String>>,
 }
 
 impl LazyLibrary {
     pub fn new(app: App) -> Self {
         Self {
+            pins: RefCell::new(
+                std::fs::read(app.profile().root().join("mini-pins.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default(),
+            ),
             app,
             entries: RefCell::default(),
             missing: RefCell::default(),
@@ -25,7 +32,31 @@ impl LazyLibrary {
         }
     }
 
-    pub fn set(&self, entries: Vec<LibraryEntry>) {
+    pub fn toggle_pin(&self, key: String) -> std::io::Result<()> {
+        let mut next = self.pins.borrow().clone();
+        if let Some(i) = next.iter().position(|k| k == &key) {
+            next.remove(i);
+        } else {
+            next.insert(0, key);
+        }
+        drx_core::paths::write_atomic(
+            &self.app.profile().root().join("mini-pins.json"),
+            &serde_json::to_vec(&next)?,
+        )?;
+        self.pins.replace(next);
+        Ok(())
+    }
+
+    pub fn set(&self, mut entries: Vec<LibraryEntry>) {
+        {
+            let pins = self.pins.borrow();
+            if !pins.is_empty() {
+                entries.sort_by_cached_key(|e| {
+                    let key = pin_key(e);
+                    pins.iter().position(|k| k == &key).unwrap_or(usize::MAX)
+                });
+            }
+        }
         *self.entries.borrow_mut() = entries;
         self.missing.borrow_mut().clear();
         self.notify.reset();
@@ -77,7 +108,10 @@ impl Model for LazyLibrary {
         }
         let downloaded =
             e.id == "downloads" || (e.kind == LibraryKind::Album && self.app.is_downloaded(&e.id));
+        let key = pin_key(&e);
         Some(LibItem {
+            pinned: self.pins.borrow().contains(&key),
+            pin_key: key.into(),
             title: e.title.into(),
             subtitle: e.subtitle.into(),
             kind: SharedString::from(kind_name(e.kind)),
@@ -85,7 +119,8 @@ impl Model for LazyLibrary {
                 LibraryGroup::Artists => "artist",
                 LibraryGroup::Liked if e.kind != LibraryKind::Top => "liked",
                 _ => kind_name(e.kind),
-            }.into(),
+            }
+            .into(),
             thumb: e.thumbnail.clone().unwrap_or_default().into(),
             id: e.id.into(),
             has_cover: cover.is_some(),
@@ -109,4 +144,8 @@ pub fn kind_name(k: LibraryKind) -> &'static str {
         LibraryKind::Remote => "remote",
         LibraryKind::Top => "top",
     }
+}
+
+fn pin_key(e: &LibraryEntry) -> String {
+    format!("{:?}:{}", e.group, e.id)
 }

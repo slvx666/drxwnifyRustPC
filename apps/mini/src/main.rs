@@ -13,6 +13,7 @@ mod history_view;
 mod home_view;
 mod hotkeys;
 mod lazy_library;
+mod sidebar;
 mod lazy_songs;
 mod likes_ui;
 mod lyrics_ui;
@@ -187,6 +188,17 @@ fn main() {
     ui.set_songs(ModelRc::from(songs.clone()));
     nav::init(&songs);
     nav::set_ui(&ui, &app);
+    sidebar::bind(&ui, &app);
+    {
+        let (weak, worker) = (ui.as_weak(), app.clone());
+        ui.on_pin_library(move |key| {
+            let Some(ui) = weak.upgrade() else { return };
+            match library_model(&ui, &worker).toggle_pin(key.to_string()) {
+                Ok(()) => ui.invoke_library_panel_changed(),
+                Err(_) => ui.set_toast("Не удалось сохранить закрепления".into()),
+            }
+        });
+    }
     refresh_library(&ui, &app, &songs);
     ui.set_view_subtitle(format!("{} треков", songs.len()).into());
 
@@ -843,6 +855,7 @@ fn main() {
                         // A click can already have updated now-id. The heart tracks its own revision.
                         likes_ui::sync_current(&ui, &app_now);
                         ui.set_now_artists(t.artist_names().into());
+                        sidebar::track(&ui, &app_now, t);
                         ui.set_now_artist_id(
                             t.artists
                                 .first()
@@ -1029,6 +1042,7 @@ fn main() {
             slint::Timer::single_shot(std::time::Duration::from_millis(150), move || {
                 pending2.set(false);
                 let Some(ui) = ui_w2.upgrade() else { return };
+                sidebar::image(&ui, &app3);
                 songs3.refresh_covers();
                 library_model(&ui, &app3).refresh_covers();
                 if ui.get_view_friends() {
@@ -1185,6 +1199,8 @@ fn main() {
         // The list's own title and subtitle, so screenshots look real.
         let item = match found {
             Some(e) => LibItem {
+                pinned: false,
+                pin_key: Default::default(),
                 artwork_kind: Default::default(),
                 title: e.title.clone().into(),
                 subtitle: e.subtitle.clone().into(),
@@ -1196,6 +1212,8 @@ fn main() {
                 downloaded: false,
             },
             None => LibItem {
+                pinned: false,
+                pin_key: Default::default(),
                 artwork_kind: Default::default(),
                 title: demo.clone().into(),
                 subtitle: "".into(),

@@ -397,6 +397,16 @@ impl App {
     /// The catalog heading (photo, releases) for a library artist page whose artist is also in a catalog
     /// (`SP_<id>`, `SP_ym_<n>`, or found on Spotify by its exact name); the page keeps the library's songs.
     pub async fn library_artist_header(&self, id: &str, name: &str) -> Option<crate::ListHeader> {
+        let (_, mut h) = self.playing_artist_header(id, name).await?;
+        h.subtitle = if h.subtitle.is_empty() {
+            "В медиатеке".into()
+        } else {
+            format!("{} · в медиатеке", h.subtitle)
+        };
+        Some(h)
+    }
+
+    pub async fn playing_artist_header(&self, id: &str, name: &str) -> Option<(String, crate::ListHeader)> {
         let cid = match catalog_id_of(id) {
             Some(c) => c,
             None => {
@@ -410,13 +420,7 @@ impl App {
             }
         };
         let page = self.catalog_artist(&cid).await?;
-        let mut h = crate::accounts::artist_header(&page);
-        h.subtitle = if h.subtitle.is_empty() {
-            "В медиатеке".into()
-        } else {
-            format!("{} · в медиатеке", h.subtitle)
-        };
-        Some(h)
+        Some((cid, crate::accounts::artist_header(&page)))
     }
 
     /// All library songs of `artist_title` grouped by album and sorted by year descending.

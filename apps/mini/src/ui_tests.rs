@@ -133,6 +133,18 @@ fn renders_mini_pages_at_supported_widths() {
     ui.set_now_info("На другой стороне города".into());
     ui.set_duration("3:54".into());
     ui.set_duration_s(234.);
+    let side = ui.global::<SideArtist>();
+    side.set_name("Линии".into());
+    side.set_catalog_id("demo".into());
+    side.set_details("58 354 слушателя за месяц · инди-рок".into());
+    side.set_credits(model(vec![SideCredit { name: "Линии".into(), id: "demo".into() }]));
+    ui.show().unwrap();
+    frame(&ui, "side-top", 1440, 900);
+    drag(&ui, 1330., 735., 140.);
+    frame(&ui, "side-bottom", 1440, 900);
+    drag(&ui, 1330., 140., 735.);
+    side.set_name(Default::default());
+    side.set_credits(Default::default());
     settings_view::wire(&ui, &app);
     lyrics_ui::wire(&ui, &app);
     let prefs = ui.global::<LyricsPrefs>();
@@ -438,4 +450,32 @@ fn renders_mini_pages_at_supported_widths() {
     settings.set_active_tab(3);
     frame(&ui, "day", 1080, 640);
     ui.hide().unwrap();
+}
+
+#[test]
+fn pin_survives_reload_and_unpin_restores_order() {
+    use drx_app::{LibraryEntry, LibraryGroup, LibraryKind};
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::start(Profile::at(dir.path()), EditionProfile::mini()).unwrap();
+    let entries = || [("liked", LibraryGroup::Liked), ("artist", LibraryGroup::Artists)]
+        .into_iter().map(|(id, group)| LibraryEntry {
+            kind: LibraryKind::Remote, id: id.into(), group, title: id.into(),
+            subtitle: String::new(), thumbnail: None, pinned: id == "liked",
+            added_ms: 0, updated_ms: 0,
+        }).collect::<Vec<_>>();
+    let lib = lazy_library::LazyLibrary::new(app.clone());
+    lib.set(entries());
+    let key = lib.row_data(1).unwrap().pin_key.to_string();
+    lib.toggle_pin(key.clone()).unwrap();
+    let lib = lazy_library::LazyLibrary::new(app.clone());
+    lib.set(entries());
+    let first = lib.row_data(0).unwrap();
+    assert!(first.pinned);
+    assert_eq!(first.id.as_str(), "artist");
+    assert_eq!(first.kind.as_str(), "remote");
+    lib.toggle_pin(key).unwrap();
+    let lib = lazy_library::LazyLibrary::new(app);
+    lib.set(entries());
+    assert_eq!(lib.row_data(0).unwrap().id.as_str(), "liked");
+    assert!(!lib.row_data(1).unwrap().pinned);
 }
