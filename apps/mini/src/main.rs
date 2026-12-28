@@ -3,6 +3,7 @@
 //! Drxwnify Mini: the native, light edition. All logic lives in `drx-app`; this file only binds the UI to it.
 
 mod artist_view;
+mod backup_ui;
 mod chat_notify;
 mod covers;
 mod discord_ui;
@@ -29,10 +30,13 @@ mod sound_ui;
 mod stats_view;
 mod themes;
 mod track_menu;
+#[cfg(test)]
+mod ui_tests;
+mod versions_ui;
 mod viewer;
 mod yt_view;
 
-use drx_app::{App, AppEvent, Command, CommandOutcome, EditionProfile, LibraryKind, ListSpec};
+use drx_app::{App, AppEvent, Command, EditionProfile, LibraryKind, ListSpec};
 use drx_core::paths::Profile;
 use lazy_songs::LazySongs;
 use slint::{ComponentHandle, ModelRc};
@@ -69,6 +73,7 @@ fn select_backend() {
 }
 
 fn main() {
+    perf::configure_allocator();
     // `--profile <folder>`: the same as DRX_PROFILE (a drxwnify:// link starts the app without the environment).
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--profile")
@@ -76,6 +81,12 @@ fn main() {
     {
         // SAFETY: the very start of main, before any other thread exists.
         unsafe { std::env::set_var("DRX_PROFILE", p) };
+    }
+    let resume = backup_ui::Resume::from_args(&args);
+    if let Some(resume) = &resume
+        && !drx_platform::wait_for_restart(resume.pid)
+    {
+        return;
     }
     select_backend();
     let profile = match std::env::var_os("DRX_PROFILE") {
@@ -127,6 +138,16 @@ fn main() {
         drx_platform::Instance::First(g) => g,
         drx_platform::Instance::Second => return,
     };
+    let restored = resume.map(|resume| resume.apply(&profile));
+    // Keep only the crash location, never account data or panic payloads.
+    let crash = profile.root().join("mini-panic.log");
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(loc) = info.location() {
+            let _ = std::fs::write(&crash, format!("{:?} {loc}", std::time::SystemTime::now()));
+        }
+        previous(info);
+    }));
     let app = App::start(profile, EditionProfile::mini()).expect("start core");
     // Developer shortcut: `--import <backup>` imports before the window opens.
     let args: Vec<String> = std::env::args().collect();
@@ -191,7 +212,33 @@ fn main() {
                 "remote" => match ListSpec::from_entry_id(item.id.as_str()) {
                     Some(spec) => spec,
                     None => match item.id.as_str() {
-                        id if id.starts_with("ym_") => app2.runtime().block_on(app2.album_page(id)),
+                        id if id.starts_with("yt:list:") => ListSpec::YtList {
+                            id: id.trim_start_matches("yt:list:").to_owned(),
+                        },
+                        id if id.starts_with("yt:ch:") => {
+                            nav::go(
+                                &ui,
+                                &app2,
+                                &songs2,
+                                nav::Page::yt(
+                                    id.trim_start_matches("yt:ch:"),
+                                    None,
+                                    &item.title,
+                                ),
+                            );
+                            return;
+                        }
+                        id if id.starts_with("ym_") => {
+                            open_music_page(
+                                &ui,
+                                &app2,
+                                id.to_owned(),
+                                false,
+                                item.title.to_string(),
+                                item.thumb.to_string(),
+                            );
+                            return;
+                        }
                         _ => return,
                     },
                 },
@@ -220,9 +267,14 @@ fn main() {
                 nav::go(&ui, &app2, &songs2, nav::Page::yt(&id, None, ""));
                 return;
             }
-            let spec = app2.runtime().block_on(app2.artist_page(&id));
-            let page = nav::Page::list(spec, "", "", None);
-            nav::go(&ui, &app2, &songs2, page);
+            open_music_page(
+                &ui,
+                &app2,
+                id.to_string(),
+                true,
+                String::new(),
+                String::new(),
+            );
         });
         let (app2, ui_w, songs2) = (app.clone(), ui.as_weak(), songs.clone());
         ui.on_open_album(move |id| {
@@ -234,7 +286,15 @@ fn main() {
             let spec = if id.starts_with("MPRE") {
                 ListSpec::YtList { id: id.to_string() }
             } else {
-                app2.runtime().block_on(app2.album_page(&id))
+                open_music_page(
+                    &ui,
+                    &app2,
+                    id.to_string(),
+                    false,
+                    String::new(),
+                    String::new(),
+                );
+                return;
             };
             let page = nav::Page::list(spec, "", "", None);
             nav::go(&ui, &app2, &songs2, page);
@@ -292,6 +352,11 @@ fn main() {
                 let Some(ui) = ui_w.upgrade() else { return };
                 settings_view::fill(&ui, &app2);
                 refresh_library(&ui, &app2, &songs2);
+                if nav::current().is_some_and(|p| p.kind == nav::PageKind::List && matches!(p.spec, ListSpec::LikedSongs | ListSpec::VkMyMusic | ListSpec::SpotifyLiked | ListSpec::YandexLiked)) {
+                    let spec = app2.primary_likes();
+                    let id = spec.entry_id().unwrap_or_else(|| "liked".into());
+                    nav::go_page(&ui, &app2, nav::Page::list(spec, "Любимые треки", &id, None));
+                }
                 let a = app2.clone();
                 app2.runtime().spawn(async move {
                     let _ = a.refresh_remote_library().await;
@@ -490,6 +555,14 @@ fn main() {
             }
         });
         let (app2, ui_w) = (app.clone(), ui.as_weak());
+        ui.on_search_retry(move || {
+            if let Some(ui) = ui_w.upgrade()
+                && let Some((query, source)) = search_view::current()
+            {
+                search_view::show(&ui, &app2, &query, source);
+            }
+        });
+        let (app2, ui_w) = (app.clone(), ui.as_weak());
         ui.on_search_play(move |i| {
             if let Some(id) = search_view::play(&app2, i.max(0) as usize)
                 && let Some(ui) = ui_w.upgrade()
@@ -641,59 +714,7 @@ fn main() {
             });
         });
     }
-    {
-        let (app2, ui_w) = (app.clone(), ui.as_weak());
-        ui.on_import_backup(move || {
-            let Some(path) = rfd::FileDialog::new()
-                .set_title("Резервная копия Drxwnify")
-                .add_filter("Резервная копия", &["backup", "zip"])
-                .pick_file()
-            else {
-                return;
-            };
-            let Some(ui) = ui_w.upgrade() else { return };
-            ui.set_toast("Импорт…".into());
-            let ui_w2 = ui_w.clone();
-            let app4 = app2.clone();
-            app2.runtime().spawn(async move {
-                let res = app4
-                    .run(Command::ImportBackup {
-                        path,
-                        keep_youtube_session: false,
-                    })
-                    .await;
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = ui_w2.upgrade() else { return };
-                    match res {
-                        Ok(CommandOutcome::Imported {
-                            songs, accounts, ..
-                        }) => {
-                            let acc: Vec<&str> = [
-                                ("Spotify", &accounts.spotify),
-                                ("Яндекс", &accounts.yandex),
-                                ("ВК", &accounts.vk),
-                            ]
-                            .into_iter()
-                            .filter(|(_, a)| a.is_some())
-                            .map(|(n, _)| n)
-                            .collect();
-                            let acc = if acc.is_empty() {
-                                "нет".to_string()
-                            } else {
-                                acc.join(", ")
-                            };
-                            ui.set_toast(
-                                format!("Импортировано: {songs} треков; аккаунты: {acc}").into(),
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(e) => ui.set_toast(format!("Не удалось импортировать: {e}").into()),
-                    }
-                    ui.invoke_library_changed();
-                });
-            });
-        });
-    }
+    backup_ui::wire(&ui, &app);
     {
         let (app2, ui_w, songs2) = (app.clone(), ui.as_weak(), songs.clone());
         ui.on_search(move |q| {
@@ -702,10 +723,10 @@ fn main() {
             if q.is_empty() {
                 return;
             }
-            // The place chosen last stays (the main catalog at first).
+            // Keep an explicitly selected source for this session.
             let source = search_view::current()
                 .map(|(_, s)| s)
-                .unwrap_or(drx_app::SearchSource::Catalog(drx_app::Source::Spotify));
+                .unwrap_or(drx_app::SearchSource::All);
             nav::go(&ui, &app2, &songs2, nav::Page::search(&q, source));
         });
     }
@@ -800,8 +821,16 @@ fn main() {
         let ui_w = ui.as_weak();
         let app_now0 = app.clone();
         app.runtime().spawn(async move {
+            let mut last_recent_track: Option<String> = None;
             while rx.changed().await.is_ok() {
                 let now = rx.borrow().clone();
+                if now.playing
+                    && let Some(t) = &now.track
+                    && last_recent_track.as_deref() != Some(t.id.as_str())
+                {
+                    last_recent_track = Some(t.id.clone());
+                    app_now0.record_played_track(t);
+                }
                 let ui_w = ui_w.clone();
                 let app_now = app_now0.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -810,8 +839,9 @@ fn main() {
                         ui.set_now_title(t.title.clone().into());
                         if ui.get_now_id() != t.id.as_str() {
                             ui.set_now_id(t.id.clone().into());
-                            likes_ui::now_changed(&ui, &app_now, t.id.clone());
                         }
+                        // A click can already have updated now-id. The heart tracks its own revision.
+                        likes_ui::sync_current(&ui, &app_now);
                         ui.set_now_artists(t.artist_names().into());
                         ui.set_now_artist_id(
                             t.artists
@@ -852,6 +882,13 @@ fn main() {
                         .iter()
                         .take(3)
                         .map(|t| QueueItem {
+                            id: t.id.clone().into(),
+                            artist_id: t
+                                .artists
+                                .first()
+                                .map(|a| a.id.clone())
+                                .unwrap_or_default()
+                                .into(),
                             title: t.title.clone().into(),
                             artists: t.artist_names().into(),
                         })
@@ -880,7 +917,16 @@ fn main() {
                     ui.set_now_shuffle(now.shuffle);
                     ui.set_now_repeat(now.repeat as i32);
                     if let Some(e) = &now.error {
-                        ui.set_toast(format!("Не удалось включить: {e}").into());
+                        let message = format!("Не удалось включить: {e}");
+                        if ui.get_playback_error_toast().as_str() != message {
+                            ui.set_playback_error_toast(message.clone().into());
+                            ui.set_toast(message.into());
+                        }
+                    } else if !ui.get_playback_error_toast().is_empty() {
+                        if ui.get_toast() == ui.get_playback_error_toast() {
+                            ui.set_toast("".into());
+                        }
+                        ui.set_playback_error_toast("".into());
                     }
                     ui.invoke_playing_changed();
                 });
@@ -955,9 +1001,9 @@ fn main() {
         let (app2, ui_w, songs2) = (app.clone(), ui.as_weak(), songs.clone());
         ui.on_library_changed(move || {
             let Some(ui) = ui_w.upgrade() else { return };
-            songs2.reopen(ListSpec::LikedSongs);
-            ui.set_view_title("Любимые треки".into());
-            ui.set_selected_id("liked".into());
+            let spec = app2.primary_likes();
+            let id = spec.entry_id().unwrap_or_else(|| "liked".into());
+            nav::go_page(&ui, &app2, nav::Page::list(spec, "Любимые треки", &id, None));
             refresh_library(&ui, &app2, &songs2);
         });
     }
@@ -1067,6 +1113,7 @@ fn main() {
         // The last run's queue, paused where it was (Android PersistentQueue).
         app.restore_queue();
     }
+    home_view::wire(&ui, &app);
     home_view::follow_friends(&ui, &app);
     ui.set_friends_available(app.friends().is_some());
     app.keep_queue_saved();
@@ -1118,7 +1165,7 @@ fn main() {
             &ui,
             &app,
             &songs,
-            nav::Page::search(&q, drx_app::SearchSource::Main),
+            nav::Page::search(&q, drx_app::SearchSource::All),
         );
     } else if let Some(demo) = std::env::var("DRX_DEMO")
         .ok()
@@ -1194,6 +1241,7 @@ fn main() {
     os::wire_title_bar(&ui);
     likes_ui::wire(&ui, &app);
     track_menu::wire(&ui, &app);
+    versions_ui::wire(&ui, &app);
     playlists_ui::wire(&ui, &app);
     friends_view::wire(&ui, &app);
     viewer::wire(&ui, &app);
@@ -1289,11 +1337,11 @@ fn main() {
         let (app2, ui_w, songs2) = (app.clone(), ui.as_weak(), songs.clone());
         ui.on_export_view(move |format| {
             let Some(ui) = ui_w.upgrade() else { return };
-            let Some(dir) = drx_platform::downloads_dir() else {
-                ui.set_toast("Не нашлась папка «Загрузки»".into());
-                return;
-            };
             let name = ui.get_view_title().to_string();
+            if format == "add" {
+                playlists_ui::ask_add_list(&ui, &app2, songs2.handle(), name);
+                return;
+            }
             if format == "copy" {
                 let (app3, ui_w2, h) = (app2.clone(), ui_w.clone(), songs2.handle());
                 app2.runtime().spawn(async move {
@@ -1329,6 +1377,10 @@ fn main() {
                 });
                 return;
             }
+            let Some(dir) = drx_platform::downloads_dir() else {
+                ui.set_toast("Не нашлась папка «Загрузки»".into());
+                return;
+            };
             let (app3, ui_w2, h) = (app2.clone(), ui_w.clone(), songs2.handle());
             app2.runtime().spawn(async move {
                 let got = app3.export_list(h, &name, &format, &dir).await;
@@ -1508,12 +1560,16 @@ fn main() {
             let Some(ui) = ui_w.upgrade() else {
                 return false;
             };
-            if os::hotkeys_on(&app2) {
-                return false; // registered system-wide: Windows hands them over itself
-            }
             match hotkeys::vk_of(&text)
                 .and_then(|vk| hotkeys::action_for(&app2, ctrl, alt, shift, vk))
             {
+                Some(id)
+                    if os::hotkeys_on(&app2)
+                        && !drx_core::paths::test_run("DRX_HOTKEYS")
+                        && !hotkeys::is_taken(id) =>
+                {
+                    false
+                }
                 Some(id) => {
                     os::perform(&ui, &app2, id);
                     true
@@ -1534,16 +1590,25 @@ fn main() {
         });
     }
 
+    if let Some(result) = restored {
+        match result {
+            Ok(()) => ui.set_toast("Резервная копия восстановлена".into()),
+            Err(message) => backup_ui::failed(&ui, message),
+        }
+    }
     perf::start_tour(&ui, &app);
     ui.run().expect("run UI");
     app.save_queue();
     app.flush_prefs();
+    backup_ui::finish_restart();
 }
 
 thread_local! {
     static LYRICS: std::cell::RefCell<Option<std::sync::Arc<drx_lyrics::Lyrics>>> = const { std::cell::RefCell::new(None) };
     static LIBRARY: std::cell::RefCell<Option<Rc<lazy_library::LazyLibrary>>> = const { std::cell::RefCell::new(None) };
     static LIB_VIEW: std::cell::RefCell<Option<drx_app::LibraryView>> = const { std::cell::RefCell::new(None) };
+    static LIB_REQUEST: std::cell::RefCell<ViewRequest> = const { std::cell::RefCell::new(ViewRequest::new()) };
+    static MUSIC_REQUEST: std::cell::RefCell<ViewRequest> = const { std::cell::RefCell::new(ViewRequest::new()) };
 }
 
 fn library_model(ui: &MainWindow, app: &App) -> Rc<lazy_library::LazyLibrary> {
@@ -1558,22 +1623,86 @@ fn library_model(ui: &MainWindow, app: &App) -> Rc<lazy_library::LazyLibrary> {
     })
 }
 
-fn refresh_library(ui: &MainWindow, app: &App, songs: &LazySongs) {
-    let view = LIB_VIEW.with(|v| {
-        v.borrow_mut()
-            .get_or_insert_with(|| app.library_view_saved())
-            .clone()
+// Cancelling a task also drops delayed lookups. The serial covers the short
+// interval between a finished lookup and its callback on the window thread.
+struct ViewRequest {
+    serial: u64,
+    pending: Option<tokio::task::JoinHandle<()>>,
+}
+impl ViewRequest {
+    const fn new() -> Self {
+        Self {
+            serial: 0,
+            pending: None,
+        }
+    }
+    fn begin(&mut self) -> u64 {
+        if let Some(task) = self.pending.take() {
+            task.abort();
+        }
+        self.serial = self.serial.wrapping_add(1);
+        self.serial
+    }
+}
+
+fn open_music_page(
+    ui: &MainWindow,
+    app: &App,
+    id: String,
+    artist: bool,
+    title: String,
+    thumb: String,
+) {
+    let generation = nav::generation();
+    let serial = MUSIC_REQUEST.with_borrow_mut(ViewRequest::begin);
+    let (weak, worker) = (ui.as_weak(), app.clone());
+    let task = app.runtime().spawn(async move {
+        let spec = if artist {
+            worker.artist_page(&id).await
+        } else {
+            worker.album_page(&id).await
+        };
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if nav::generation() != generation || MUSIC_REQUEST.with_borrow(|r| r.serial != serial)
+            {
+                return;
+            }
+            let selected = if title.is_empty() { "" } else { id.as_str() };
+            let page =
+                nav::Page::list(spec, &title, selected, (!thumb.is_empty()).then_some(thumb));
+            nav::go_page(&ui, &worker, page);
+        });
     });
-    let entries = app
-        .runtime()
-        .block_on(app.library_view(&view))
-        .unwrap_or_default();
-    let lib = library_model(ui, app);
-    lib.set(entries);
+    MUSIC_REQUEST.with_borrow_mut(|r| r.pending = Some(task));
+}
+
+fn refresh_library(ui: &MainWindow, app: &App, songs: &LazySongs) {
+    let view =
+        LIB_VIEW.with_borrow_mut(|v| v.get_or_insert_with(|| app.library_view_saved()).clone());
     sync_library_view(ui, &view);
-    // «Empty library» means nothing at all, not an empty filter or search.
-    let filtered = view.filter.is_some() || !view.query.is_empty();
-    ui.set_empty_library(!filtered && songs.len() == 0 && lib.len() <= 1);
+    let serial = LIB_REQUEST.with_borrow_mut(ViewRequest::begin);
+    let (weak, worker, len) = (ui.as_weak(), app.clone(), songs.len());
+    let task = app.runtime().spawn(async move {
+        if !view.query.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+        }
+        let result = worker.library_view(&view).await;
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if LIB_REQUEST.with_borrow(|r| r.serial != serial) {
+                return;
+            }
+            let Ok(entries) = result else {
+                ui.set_toast("Не удалось обновить библиотеку".into());
+                return;
+            };
+            let lib = library_model(&ui, &worker);
+            lib.set(entries);
+            let filtered = view.filter.is_some() || !view.query.is_empty();
+            let count = nav::songs().map_or(len, |s| s.len());
+            ui.set_empty_library(!filtered && count == 0 && lib.len() <= 1);
+        });
+    });
+    LIB_REQUEST.with_borrow_mut(|r| r.pending = Some(task));
 }
 
 fn sync_library_view(ui: &MainWindow, v: &drx_app::LibraryView) {
@@ -1605,13 +1734,14 @@ fn change_library_view(
     songs: &LazySongs,
     f: impl FnOnce(&mut drx_app::LibraryView),
 ) {
-    let view = LIB_VIEW.with(|v| {
-        let mut v = v.borrow_mut();
+    LIB_VIEW.with_borrow_mut(|v| {
         let view = v.get_or_insert_with(|| app.library_view_saved());
+        let before = (view.filter, view.sort, view.descending);
         f(view);
-        view.clone()
+        if before != (view.filter, view.sort, view.descending) {
+            let _ = app.save_library_view(view);
+        }
     });
-    let _ = app.save_library_view(&view);
     refresh_library(ui, app, songs);
 }
 

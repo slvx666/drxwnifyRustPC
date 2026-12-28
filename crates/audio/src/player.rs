@@ -51,6 +51,7 @@ pub enum PlayerEvent {
     /// Decoding failed; the app may skip to the next track (Android: autoSkipNextOnError).
     Failed {
         track: TrackId,
+        position_s: f64,
         error: String,
     },
     Idle,
@@ -79,6 +80,14 @@ struct Track {
     offset_s: f64,
     duration_s: Option<f64>,
     gain: f32,
+}
+
+impl Track {
+    fn position(&self) -> f64 {
+        let frames = self.shared.played.load(Ordering::Relaxed) as i64
+            + self.shared.adjust.load(Ordering::Relaxed);
+        self.offset_s + frames.max(0) as f64 / RATE as f64
+    }
 }
 
 struct State {
@@ -152,14 +161,12 @@ impl Player {
     }
 
     /// Decodes `source` on a new thread starting at `start_s`. Returns the track and its first voice.
-    fn spawn_track<S: ByteSource + 'static>(
+    fn spawn_track(
         &self,
-        source: S,
-        ext: Option<&str>,
+        mut dec: Decoder,
         start_s: f64,
         gain: f32,
     ) -> Result<(Track, VoiceIn), String> {
-        let mut dec = Decoder::open(source, ext).map_err(|e| e.to_string())?;
         let duration_s = dec.duration_s();
         let offset_s = if start_s > 0.0 {
             dec.seek(start_s).map_err(|e| e.to_string())?
@@ -215,7 +222,14 @@ impl Player {
         start_s: f64,
         gain: f32,
     ) -> Result<TrackId, String> {
-        let (track, voice) = self.spawn_track(source, ext, start_s, gain)?;
+        let decoder = Decoder::open(source, ext).map_err(|e| e.to_string())?;
+        self.play_decoded(decoder, start_s, gain)
+    }
+
+    /// The caller can probe a slow source and check it is still current before
+    /// committing it to the mixer. With a zero offset there is no network I/O.
+    pub fn play_decoded(&self, decoder: Decoder, start_s: f64, gain: f32) -> Result<TrackId, String> {
+        let (track, voice) = self.spawn_track(decoder, start_s, gain)?;
         let id = track.id;
         let dropped = {
             let mut st = self.state.lock().expect("state");
@@ -241,7 +255,12 @@ impl Player {
         ext: Option<&str>,
         gain: f32,
     ) -> Result<TrackId, String> {
-        let (track, voice) = self.spawn_track(source, ext, 0.0, gain)?;
+        let decoder = Decoder::open(source, ext).map_err(|e| e.to_string())?;
+        self.queue_decoded(decoder, gain)
+    }
+
+    pub fn queue_decoded(&self, decoder: Decoder, gain: f32) -> Result<TrackId, String> {
+        let (track, voice) = self.spawn_track(decoder, 0.0, gain)?;
         let id = track.id;
         self.state.lock().expect("state").queued = Some(track);
         self.cmd(MixCmd::Queue(voice));
@@ -282,6 +301,19 @@ impl Player {
         self.cmd(MixCmd::SetPostFx(fx));
     }
 
+    /// The second output: a device id from [`crate::output::list_output_devices`] (None = off).
+    pub fn set_cable_device(&self, id: Option<&str>) {
+        self.output
+            .send(crate::output::OutCmd::Cable(id.map(str::to_string)));
+    }
+
+    /// The cable's own equaliser, distortion (0..1) and loudness (dB, up to +24); the app volume does not touch it.
+    pub fn set_cable_fx(&self, eq: Option<&crate::dsp::EqProfile>, drive: f32, gain_db: f32) {
+        self.cmd(MixCmd::SetCableFx(Box::new(crate::cable::CableFx::new(
+            eq, drive, gain_db,
+        ))));
+    }
+
     /// Starts a crossfade into a new track over `secs`.
     pub fn crossfade_to<S: ByteSource + 'static>(
         &self,
@@ -290,7 +322,12 @@ impl Player {
         gain: f32,
         secs: f32,
     ) -> Result<TrackId, String> {
-        let (track, voice) = self.spawn_track(source, ext, 0.0, gain)?;
+        let decoder = Decoder::open(source, ext).map_err(|e| e.to_string())?;
+        self.crossfade_decoded(decoder, gain, secs)
+    }
+
+    pub fn crossfade_decoded(&self, decoder: Decoder, gain: f32, secs: f32) -> Result<TrackId, String> {
+        let (track, voice) = self.spawn_track(decoder, 0.0, gain)?;
         let id = track.id;
         {
             let mut st = self.state.lock().expect("state");
@@ -369,11 +406,7 @@ impl Player {
         match &st.current {
             Some(t) => PlaybackClock {
                 track: Some(t.id),
-                position_s: t.offset_s
-                    + (t.shared.played.load(Ordering::Relaxed) as i64
-                        + t.shared.adjust.load(Ordering::Relaxed))
-                    .max(0) as f64
-                        / RATE as f64,
+                position_s: t.position(),
                 duration_s: t.duration_s,
                 playing: !st.paused,
                 at: Instant::now(),
@@ -483,6 +516,7 @@ fn decode_loop(
                 }
                 Err(e) => {
                     tracing::warn!("decode error: {e}");
+                    shared.failed.store(true, Ordering::Release);
                     ended = true;
                 }
             }
@@ -612,15 +646,21 @@ fn event_loop(
                     if let Some(t) = map(v) {
                         p.voices.lock().expect("voices").retain(|(x, _)| *x != v);
                         let mut st = p.state.lock().expect("state");
-                        if st
-                            .current
-                            .as_ref()
-                            .is_some_and(|c| c.id == t && c.voice == v)
-                        {
+                        // Report failures only for the current voice. Replaced voices
+                        // and the outgoing side of a crossfade end normally.
+                        let mut event = PlayerEvent::Ended(t);
+                        if let Some(track) = st.current.as_ref().filter(|c| c.id == t && c.voice == v) {
+                            if track.shared.failed.load(Ordering::Acquire) {
+                                event = PlayerEvent::Failed {
+                                    track: t,
+                                    position_s: track.position(),
+                                    error: "Не удалось дочитать аудио".into(),
+                                };
+                            }
                             st.current = None;
                         }
                         drop(st);
-                        let _ = tx.send(PlayerEvent::Ended(t));
+                        let _ = tx.send(event);
                     }
                 }
                 MixEvent::Idle => {

@@ -1551,6 +1551,7 @@ dependencies = [
 name = "drx-app"
 version = "1.0.1"
 dependencies = [
+ "async-trait",
  "drx-audio",
  "drx-catalog",
  "drx-core",
@@ -1745,10 +1746,12 @@ dependencies = [
  "embed-resource",
  "i-slint-backend-winit",
  "idna_adapter",
+ "image",
  "rfd",
  "serde_json",
  "slint",
  "slint-build",
+ "tempfile",
  "tokio",
  "tracing",
  "unicode-normalization",

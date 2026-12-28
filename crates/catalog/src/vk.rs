@@ -57,6 +57,19 @@ impl VkError {
             }
         )
     }
+    /// True when following up with more VK search calls would be pointless or overload the service.
+    pub fn stops_search(&self) -> bool {
+        matches!(self, VkError::NoAccount)
+            || self.token_revoked()
+            || self.search_flooded()
+            || matches!(
+                self,
+                VkError::Api {
+                    code: TOO_MANY_REQUESTS,
+                    ..
+                } | VkError::Http(HttpError::RateLimited { .. })
+            )
+    }
 }
 
 pub type Result<T> = std::result::Result<T, VkError>;
@@ -380,6 +393,93 @@ fn items(v: &Value) -> Vec<&Value> {
             .unwrap_or_default(),
         _ => Vec::new(),
     }
+}
+
+/// An empty array is a normal search miss. Missing sections (API errors or
+/// changed shapes) must not be cached as successful empty responses.
+fn search_items(v: &Value) -> Result<&[Value]> {
+    v.pointer("/response/items")
+        .or_else(|| v.get("response"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| VkError::Api {
+            code: 0,
+            message: "invalid search response".into(),
+        })
+}
+
+fn parse_search_artists(v: &Value) -> Result<Vec<ArtistSummary>> {
+    let items = search_items(v)?;
+    let artists: Vec<_> = items
+        .iter()
+        .filter_map(|a| {
+            let id = nonempty(a, "id")
+                .or_else(|| {
+                    a.get("id")
+                        .and_then(Value::as_i64)
+                        .filter(|&n| n != 0)
+                        .map(|n| n.to_string())
+                })
+                .filter(|id| id != "0")?;
+            Some(ArtistSummary {
+                id: format!("vkar_{id}"),
+                name: nonempty(a, "name")?,
+                images: artist_photo(a),
+            })
+        })
+        .take(20)
+        .collect();
+    if artists.is_empty() && !items.is_empty() {
+        return Err(VkError::Api {
+            code: 0,
+            message: "invalid audio.searchArtists items".into(),
+        });
+    }
+    Ok(artists)
+}
+
+fn parse_search_albums(v: &Value) -> Result<Vec<AlbumSummary>> {
+    let items = search_items(v)?;
+    let albums: Vec<_> = items
+        .iter()
+        .filter_map(parse_playlist)
+        .map(|p| AlbumSummary {
+            id: p.playlist.id,
+            name: p.playlist.name,
+            artists: vec![ArtistRef {
+                id: String::new(),
+                name: p.artist,
+            }],
+            images: p.playlist.images,
+            date: p.year.map(|y| y.to_string()),
+            kind: "album".into(),
+        })
+        .take(20)
+        .collect();
+    if albums.is_empty() && !items.is_empty() {
+        return Err(VkError::Api {
+            code: 0,
+            message: "invalid audio.searchAlbums items".into(),
+        });
+    }
+    Ok(albums)
+}
+
+fn parse_search_playlists(v: &Value) -> Result<Vec<Playlist>> {
+    let items = search_items(v)?;
+    let playlists: Vec<_> = items
+        .iter()
+        .filter_map(parse_playlist)
+        .map(|p| p.playlist)
+        .take(20)
+        .collect();
+    if playlists.is_empty() && !items.is_empty() {
+        return Err(VkError::Api {
+            code: 0,
+            message: "invalid audio.searchPlaylists items".into(),
+        });
+    }
+    Ok(playlists)
 }
 
 pub struct Vk {
@@ -738,60 +838,49 @@ impl Vk {
     /// `searchAlbums`, `searchPlaylists`). Tracks come back with their URLs; a failing section is just empty.
     pub async fn search_all(&self, text: &str) -> Result<(SearchResults, Vec<VkAudio>)> {
         let audios = self.search(text, 40).await?;
-        let q = || vec![("q", text.to_string()), ("count", "20".to_string())];
-        let artists = self
-            .call("audio.searchArtists", &q())
-            .await
-            .map(|v| {
-                items(&v)
-                    .into_iter()
-                    .filter_map(|a| {
-                        let id = nonempty(a, "id")?;
-                        Some(ArtistSummary {
-                            id: format!("vkar_{id}"),
-                            name: nonempty(a, "name")?,
-                            images: artist_photo(a),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let playlists_of = |v: Value| -> Vec<VkPlaylist> {
-            items(&v).into_iter().filter_map(parse_playlist).collect()
-        };
-        let albums = self
-            .call("audio.searchAlbums", &q())
-            .await
-            .map(playlists_of)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| AlbumSummary {
-                id: p.playlist.id,
-                name: p.playlist.name,
-                artists: vec![ArtistRef {
-                    id: String::new(),
-                    name: p.artist,
-                }],
-                images: p.playlist.images,
-                date: p.year.map(|y| y.to_string()),
-                kind: "album".into(),
-            })
-            .collect();
-        let playlists = self
-            .call("audio.searchPlaylists", &q())
-            .await
-            .map(playlists_of)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.playlist)
-            .collect();
-        let results = SearchResults {
+        let mut results = SearchResults {
             tracks: audios.iter().map(|a| a.track.clone()).collect(),
-            artists,
-            albums,
-            playlists,
+            ..Default::default()
         };
+        match self.search_artists(text).await {
+            Ok(a) => results.artists = a,
+            Err(e) if e.stops_search() => return Ok((results, audios)),
+            Err(_) => {}
+        }
+        match self.search_albums(text).await {
+            Ok(a) => results.albums = a,
+            Err(e) if e.stops_search() => return Ok((results, audios)),
+            Err(_) => {}
+        }
+        if let Ok(p) = self.search_playlists(text).await {
+            results.playlists = p;
+        }
         Ok((results, audios))
+    }
+
+    /// Mini requests these only after the first track search succeeded. Each
+    /// request still passes through the same rate limiter as audio.search.
+    async fn search_section(&self, method: &str, text: &str) -> Result<Value> {
+        self.call(
+            method,
+            &[("q", text.to_string()), ("count", "20".to_string())],
+        )
+        .await
+    }
+
+    pub async fn search_artists(&self, text: &str) -> Result<Vec<ArtistSummary>> {
+        let v = self.search_section("audio.searchArtists", text).await?;
+        parse_search_artists(&v)
+    }
+
+    pub async fn search_albums(&self, text: &str) -> Result<Vec<AlbumSummary>> {
+        let v = self.search_section("audio.searchAlbums", text).await?;
+        parse_search_albums(&v)
+    }
+
+    pub async fn search_playlists(&self, text: &str) -> Result<Vec<Playlist>> {
+        let v = self.search_section("audio.searchPlaylists", text).await?;
+        parse_search_playlists(&v)
     }
 
     pub async fn search(&self, text: &str, count: u32) -> Result<Vec<VkAudio>> {
@@ -806,7 +895,19 @@ impl Vk {
                 ],
             )
             .await?;
-        Ok(items(&v).into_iter().filter_map(parse_audio).collect())
+        let items = search_items(&v)?;
+        let audios: Vec<_> = items
+            .iter()
+            .filter_map(parse_audio)
+            .take(count as usize)
+            .collect();
+        if audios.is_empty() && !items.is_empty() {
+            return Err(VkError::Api {
+                code: 0,
+                message: "invalid audio.search items".into(),
+            });
+        }
+        Ok(audios)
     }
 }
 
@@ -814,6 +915,70 @@ impl Vk {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn search_distinguishes_empty_sections_from_malformed_payloads() {
+        assert!(
+            search_items(&json!({"response":{"count":0,"items":[]}}))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            search_items(&json!({"response":[{"id":1}]})).unwrap().len(),
+            1
+        );
+        assert!(search_items(&json!({"response":{"count":2}})).is_err());
+        assert!(search_items(&json!({"error":"bad response"})).is_err());
+        assert!(search_items(&json!({"response":{"count":0,"items":null}})).is_err());
+    }
+
+    #[test]
+    fn search_section_parsers_and_stop_conditions() {
+        let empty = json!({"response":{"items":[]}});
+        assert!(parse_search_artists(&empty).unwrap().is_empty());
+        assert!(parse_search_albums(&empty).unwrap().is_empty());
+        assert!(parse_search_playlists(&empty).unwrap().is_empty());
+
+        let artists =
+            json!({"response":{"items":[{"id":42,"name":"Artist"},{"id":"0","name":"Skip"}]}});
+        let parsed = parse_search_artists(&artists).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "vkar_42");
+
+        let bad = json!({"response":{"items":[{"malformed":true}]}});
+        assert!(parse_search_artists(&bad).is_err());
+        assert!(parse_search_albums(&bad).is_err());
+        assert!(parse_search_playlists(&bad).is_err());
+
+        for err in [
+            VkError::NoAccount,
+            VkError::Api {
+                code: AUTH_FAILED,
+                message: String::new(),
+            },
+            VkError::Api {
+                code: TOO_MANY_REQUESTS,
+                message: String::new(),
+            },
+            VkError::Api {
+                code: FLOOD_CONTROL,
+                message: String::new(),
+            },
+            VkError::Http(HttpError::RateLimited {
+                host: "api.vk.com".into(),
+                retry_after: None,
+            }),
+        ] {
+            assert!(err.stops_search());
+        }
+        assert!(
+            !(VkError::Api {
+                code: 0,
+                message: "invalid".into(),
+            })
+            .stops_search()
+        );
+    }
 
     #[test]
     fn mp3_url_like_android() {

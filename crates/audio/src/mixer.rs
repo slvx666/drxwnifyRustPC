@@ -20,6 +20,8 @@ pub struct VoiceShared {
     pub played: AtomicU64,
     /// Set by the decoder thread when no more samples will come.
     pub input_done: AtomicBool,
+    /// Set only for a decoder error, never on a normal end or a user skip.
+    pub failed: AtomicBool,
     /// Track frames the output does not show one to one (silence cut, tempo): added to `played` for the clock.
     pub adjust: std::sync::atomic::AtomicI64,
 }
@@ -54,6 +56,8 @@ pub enum MixCmd {
     Pause(bool),
     /// Equaliser and balance on the mix (None = off).
     SetPostFx(Option<Box<crate::dsp::PostFx>>),
+    /// Equaliser, distortion and loudness of the cable output's copy of the mix.
+    SetCableFx(Box<crate::cable::CableFx>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +113,10 @@ pub struct Mixer {
     events: rtrb::Producer<MixEvent>,
     idle_sent: bool,
     post: Option<Box<crate::dsp::PostFx>>,
+    /// The ring that feeds the cable output (None = no cable).
+    cable: Option<rtrb::Producer<f32>>,
+    cable_fx: Box<crate::cable::CableFx>,
+    cable_buf: Vec<f32>,
 }
 
 impl Mixer {
@@ -122,7 +130,15 @@ impl Mixer {
             events,
             idle_sent: true,
             post: None,
+            cable: None,
+            cable_fx: Box::default(),
+            cable_buf: Vec::with_capacity(16_384),
         }
+    }
+
+    /// Connects (or disconnects) the cable output. The mix before the master volume goes into this ring.
+    pub fn set_cable_tap(&mut self, tap: Option<rtrb::Producer<f32>>) {
+        self.cable = tap;
     }
 
     fn emit(&mut self, e: MixEvent) {
@@ -222,6 +238,7 @@ impl Mixer {
                 }
                 MixCmd::Pause(p) => self.paused = p,
                 MixCmd::SetPostFx(fx) => self.post = fx,
+                MixCmd::SetCableFx(fx) => self.cable_fx = fx,
             }
         }
     }
@@ -231,6 +248,11 @@ impl Mixer {
         self.apply_commands();
         out.fill(0.0);
         let frames = out.len() / 2;
+        let tap = self.cable.is_some();
+        if tap {
+            self.cable_buf.clear();
+            self.cable_buf.resize(out.len(), 0.0);
+        }
         // Fully paused: output silence and leave the rings untouched.
         if self.paused && self.pause_level == 0 {
             return;
@@ -291,12 +313,23 @@ impl Mixer {
                 // else: buffer underrun; the decoder is late. Output silence for this voice.
                 i += 1;
             }
+            if tap {
+                self.cable_buf[f * 2] = l * pause_gain;
+                self.cable_buf[f * 2 + 1] = r * pause_gain;
+            }
             let m = self.master * pause_gain;
             out[f * 2] = l * m;
             out[f * 2 + 1] = r * m;
         }
         if let Some(fx) = self.post.as_mut() {
             fx.process(out);
+        }
+        if let Some(prod) = self.cable.as_mut() {
+            self.cable_fx.process(&mut self.cable_buf);
+            for s in &self.cable_buf {
+                // Full ring: the cable device is slow or gone; drop the sample.
+                let _ = prod.push(*s);
+            }
         }
         if self.voices.is_empty() && !self.idle_sent {
             self.idle_sent = true;

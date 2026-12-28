@@ -184,6 +184,8 @@ pub trait AudioProvider: Send + Sync {
     fn loudness_db(&self, _track_id: &str) -> Option<f32> {
         None
     }
+    /// An expired signed URL or a refused first range must not poison future attempts.
+    fn invalidate(&self, _track_id: &str) {}
     /// A fresh stream for a previously found match, or None if it can no longer be played.
     async fn stream(
         &self,

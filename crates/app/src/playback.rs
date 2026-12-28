@@ -2,20 +2,36 @@
 //! The UIs only send commands (play list from index, toggle, next, previous, seek, volume) and render
 //! [`NowPlaying`] plus the player clock.
 
+mod streams;
+mod versions;
+pub use versions::AudioVersion;
+
+use drx_audio::decode::Decoder;
 use drx_audio::hls::{Fetcher, HlsOpener, parse_media_playlist};
 use drx_audio::player::{PlaybackClock, Player, PlayerEvent};
 use drx_audio::source::{CachedSource, RangeOpener};
 use drx_catalog::model::Track;
 use drx_core::http::{Http, Method};
+use drx_resolver::parallel::PickMode;
 use drx_resolver::provider::{
-    AudioProvider, AudioQuery, AudioStream, DEFAULT_ORDER, ProviderId, ProviderMatch,
+    AudioProvider, AudioQuery, AudioStream, ProviderId, ProviderMatch,
 };
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
+
+/// The cable output's settings.
+#[derive(Default, Clone)]
+pub struct CableCfg {
+    pub device: Option<String>,
+    pub eq: Option<drx_audio::dsp::EqProfile>,
+    pub drive: f32,
+    pub gain_db: f32,
+}
 
 /// A track the player can start: catalog metadata plus where its audio is (when already known).
 #[derive(Debug, Clone, PartialEq)]
@@ -94,7 +110,8 @@ struct BlockingBody {
 impl Read for BlockingBody {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         while self.pos >= self.buf.len() {
-            match self.handle.block_on(self.resp.chunk()) {
+            match self.handle.block_on(async { tokio::time::timeout(Duration::from_secs(8), self.resp.chunk()).await })
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "audio data"))? {
                 Ok(Some(b)) => {
                     self.buf = b.to_vec();
                     self.pos = 0;
@@ -130,6 +147,17 @@ struct ChunkedBody {
     at: usize,
 }
 
+fn validate_audio_response(status: u16, len: Option<u64>, content_type: Option<&str>, offset: u64) -> std::io::Result<()> {
+    if !matches!(status, 200 | 206) || (offset > 0 && status != 206) {
+        return Err(std::io::Error::other(format!("HTTP {status} for audio range")));
+    }
+    let kind = content_type.unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if len == Some(0) || kind.starts_with("text/") || kind.contains("json") || kind.contains("xml") {
+        return Err(std::io::Error::other("expected an audio stream"));
+    }
+    Ok(())
+}
+
 impl HttpOpener {
     /// One range of the stream: (its bytes, the whole length).
     fn range(&self, from: u64, to: u64) -> std::io::Result<(Vec<u8>, Option<u64>)> {
@@ -137,24 +165,35 @@ impl HttpOpener {
             .http
             .client()
             .request(Method::GET, &self.url)
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(if from==0 {8} else {30}))
             .header("Range", format!("bytes={from}-{to}"));
         if let Some(ua) = self.user_agent {
             req = req.header("User-Agent", ua);
         }
         self.handle.block_on(async move {
             let resp = req.send().await.map_err(std::io::Error::other)?;
-            if !resp.status().is_success() {
-                return Err(std::io::Error::other(format!("HTTP {}", resp.status())));
-            }
+            validate_audio_response(resp.status().as_u16(),resp.content_length(),
+                resp.headers().get("content-type").and_then(|v|v.to_str().ok()),from)?;
             let total = resp
                 .headers()
                 .get("content-range")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.rsplit('/').next())
                 .and_then(|t| t.parse().ok());
-            let body = resp.bytes().await.map_err(std::io::Error::other)?;
-            Ok((body.to_vec(), total))
+            let limit = to - from + 1;
+            if resp.content_length().is_some_and(|n| n > limit) {
+                return Err(std::io::Error::other("server ignored audio range"));
+            }
+            let mut resp = resp;
+            let mut body = Vec::with_capacity(resp.content_length().unwrap_or(0) as usize);
+            while let Some(part) = resp.chunk().await.map_err(std::io::Error::other)? {
+                if (body.len() + part.len()) as u64 > limit {
+                    return Err(std::io::Error::other("audio range too large"));
+                }
+                body.extend_from_slice(&part);
+            }
+            if body.is_empty() { return Err(std::io::Error::other("empty audio range")); }
+            Ok((body, total))
         })
     }
 
@@ -224,11 +263,11 @@ impl RangeOpener for HttpOpener {
         // send() must run inside the runtime: reqwest creates its timeout timer when the request is made.
         let resp = self
             .handle
-            .block_on(async move { req.send().await })
+            .block_on(async move { tokio::time::timeout(Duration::from_secs(6),req.send()).await })
+            .map_err(|_|std::io::Error::new(std::io::ErrorKind::TimedOut, "audio headers"))?
             .map_err(std::io::Error::other)?;
-        if !resp.status().is_success() {
-            return Err(std::io::Error::other(format!("HTTP {}", resp.status())));
-        }
+        validate_audio_response(resp.status().as_u16(), resp.content_length(),
+            resp.headers().get("content-type").and_then(|v|v.to_str().ok()),offset)?;
         let total = if offset == 0 {
             resp.content_length()
         } else {
@@ -258,7 +297,7 @@ struct HttpFetcher {
 
 impl Fetcher for HttpFetcher {
     fn get(&self, url: &str) -> std::io::Result<Vec<u8>> {
-        let mut req = self.http.client().request(Method::GET, url);
+        let mut req = self.http.client().request(Method::GET, url).timeout(Duration::from_secs(8));
         if let Some(ua) = self.user_agent {
             req = req.header("User-Agent", ua);
         }
@@ -275,11 +314,8 @@ impl Fetcher for HttpFetcher {
     }
 }
 
-type Source = (
-    Box<dyn drx_audio::decode::ByteSource>,
-    Option<&'static str>,
-    f32,
-);
+// Only a successfully opened decoder is eligible for caching, gapless or crossfade.
+type Source = (Decoder, f32);
 
 /// The next track got ready before the current one ends (Android: ExoPlayer's gapless playlist and the crossfade
 /// trigger in MusicService.scheduleCrossfade).
@@ -306,9 +342,10 @@ pub struct Transitions {
 }
 
 pub(crate) fn cache_name(id: &str) -> String {
-    id.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
+    // Distinct URLs, dashes and underscores must never alias the same file.
+    // Keep private access keys out of names and stay under Windows path limits.
+    use sha2::{Digest, Sha256};
+    format!("track-{:x}", Sha256::digest(id.as_bytes()))
 }
 
 pub(crate) struct Playback {
@@ -329,7 +366,15 @@ pub(crate) struct Playback {
     /// Tracks skipped in a row for errors (a run of them stops: the network is likely down).
     skipped: std::sync::atomic::AtomicU32,
     /// Generation counter: incremented on every start_index; stale threads check this before playing.
+    pub(crate) personal: watch::Sender<u64>,
+    waiting_for_more: std::sync::atomic::AtomicBool,
     epoch: std::sync::atomic::AtomicU64,
+    // Serialise only the mixer handoff. No stream or decoder I/O under this lock.
+    handoff: Mutex<()>,
+    prefetch: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    hint: Mutex<Option<streams::Hint>>,
+    // The failed match of a mid-track retry. One recovery per start.
+    recovering: std::sync::atomic::AtomicBool,
     /// Downloaded tracks: track id → (file, format hint). Played from disk, no network.
     pub downloaded: Mutex<std::collections::HashMap<String, (PathBuf, Option<String>)>>,
     /// The sleep timer's fade (0..1) on top of the volume.
@@ -338,11 +383,11 @@ pub(crate) struct Playback {
     pub providers: Mutex<Vec<Arc<dyn AudioProvider>>>,
     /// The music database: stored matches (`audio_fallback_match`, shared with Android) are tried before a search.
     pub store: Mutex<Option<drx_core::store::Store>>,
-    /// Streams found this session, by catalog track id (provider match kept for a fresh URL later).
-    resolved: Mutex<std::collections::HashMap<String, (ProviderMatch, AudioQuery)>>,
-    /// In-memory cache of resolved streams and gains with timestamps to avoid redundant network resolution.
-    resolved_streams:
-        Mutex<std::collections::HashMap<String, (AudioStream, f32, std::time::Instant)>>,
+    pick_mode: Mutex<(PickMode, bool)>,
+    stream_revision: std::sync::atomic::AtomicU64,
+    // Manual choices invalidate pending writes, without interrupting an unrelated song or download.
+    choice_revision: Arc<std::sync::atomic::AtomicU64>,
+    resolved_streams: Mutex<std::collections::HashMap<String, streams::Cached>>,
     /// Loudness normalisation of YouTube streams (audioNormalization).
     pub normalize: std::sync::atomic::AtomicBool,
     transitions: Mutex<Transitions>,
@@ -351,6 +396,8 @@ pub(crate) struct Playback {
     prep: Mutex<Option<Prep>>,
     /// Equaliser profile and balance, set again when the device opens.
     effects: Mutex<(Option<drx_audio::dsp::EqProfile>, f32)>,
+    /// The second output: device id, its equaliser, distortion 0..1, loudness in dB.
+    cable: Mutex<CableCfg>,
     /// Lyrics sources switched on: (LrcLib, KuGou) — enableLrclib / enableKugou.
     pub lyrics_sources: Mutex<drx_lyrics::Sources>,
 }
@@ -372,10 +419,18 @@ impl Playback {
             downloaded: Mutex::new(std::collections::HashMap::new()),
             skip_on_error: std::sync::atomic::AtomicBool::new(false),
             skipped: std::sync::atomic::AtomicU32::new(0),
+            personal: watch::channel(0).0,
+            waiting_for_more: std::sync::atomic::AtomicBool::new(false),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            handoff: Mutex::default(),
+            prefetch: Mutex::default(),
+            hint: Mutex::default(),
+            recovering: std::sync::atomic::AtomicBool::new(false),
             providers: Mutex::new(Vec::new()),
             store: Mutex::new(None),
-            resolved: Mutex::new(std::collections::HashMap::new()),
+            stream_revision: std::sync::atomic::AtomicU64::new(0),
+            pick_mode: Mutex::new((PickMode::Auto, false)),
+            choice_revision: Arc::default(),
             resolved_streams: Mutex::new(std::collections::HashMap::new()),
             normalize: std::sync::atomic::AtomicBool::new(true),
             transitions: Mutex::new(Transitions {
@@ -385,6 +440,7 @@ impl Playback {
             hold_next: std::sync::atomic::AtomicBool::new(false),
             prep: Mutex::new(None),
             effects: Mutex::new((None, 0.0)),
+            cable: Mutex::new(CableCfg::default()),
             lyrics_sources: Mutex::new(drx_lyrics::Sources::default()),
         });
         pb.prune_audio_cache(500 * 1024 * 1024);
@@ -434,6 +490,15 @@ impl Playback {
             p.set_effects(eq.as_ref(), balance);
         }
         *self.effects.lock().expect("effects") = (eq, balance);
+    }
+
+    /// The cable output (a virtual audio cable next to the speakers): its device and its own sound.
+    pub fn set_cable(&self, cfg: CableCfg) {
+        if let Some(p) = self.player.lock().expect("player lock").as_ref() {
+            p.set_cable_fx(cfg.eq.as_ref(), cfg.drive, cfg.gain_db);
+            p.set_cable_device(cfg.device.as_deref());
+        }
+        *self.cable.lock().expect("cable") = cfg;
     }
 
     /// Forgets the prepared next track (the queue or the settings changed, or another track was asked for).
@@ -493,6 +558,13 @@ impl Playback {
                 this.drop_prep();
                 continue;
             }
+            let t = *this.transitions.lock().expect("transitions");
+            // Most of a track needs no queue clones or album comparisons.
+            if rem > t.crossfade_s.max(0.0) as f64 + 20.0 {
+                if this.prep.lock().expect("prep").is_some() { this.drop_prep(); }
+                continue;
+            }
+            let generation = this.epoch.load(Ordering::Acquire);
             let Some((ni, cur_item, next)) = this
                 .natural_next()
                 .filter(|(_, c, n)| c.track.id != n.track.id)
@@ -500,7 +572,6 @@ impl Playback {
                 this.drop_prep();
                 continue;
             };
-            let t = *this.transitions.lock().expect("transitions");
             let album = |p: &Playable| {
                 p.track
                     .album
@@ -525,6 +596,12 @@ impl Playback {
                     if rem > (if fade { cf } else { 0.0 }) + 20.0 {
                         continue;
                     }
+                    {
+                    let _gate = this.handoff.lock().expect("playback handoff");
+                    if this.epoch.load(Ordering::Acquire) != generation
+                        || *this.current_id.lock().expect("current") != Some(cur)
+                        || !this.natural_next().is_some_and(|(idx,_,n)|idx==ni && n.track.id==next.track.id)
+                        || !this.now.borrow().playing { continue; }
                     *this.prep.lock().expect("prep") = Some(Prep {
                         after: cur,
                         index: ni,
@@ -533,14 +610,17 @@ impl Playback {
                         queued: None,
                         ready: None,
                     });
-                    let opened = this.source_for(&next);
+                    }
+                    let opened = this.source_for(&next, generation, None, true);
+                    let _gate = this.handoff.lock().expect("playback handoff");
+                    if this.epoch.load(Ordering::Acquire) != generation {continue;}
                     let mut prep = this.prep.lock().expect("prep");
                     let Some(p) = prep.as_mut().filter(|p| fits(p)) else {
                         continue;
                     };
                     match opened {
                         Ok(src) if fade => p.ready = Some(src),
-                        Ok((src, ext, gain)) => match player.queue_next(src, ext, gain) {
+                        Ok((decoder, gain)) => match player.queue_decoded(decoder, gain) {
                             Ok(id) => p.queued = Some(id),
                             Err(e) => tracing::info!("next track not queued: {e}"),
                         },
@@ -551,19 +631,23 @@ impl Playback {
                 }
             }
             if fade && rem <= cf {
+                let _gate = this.handoff.lock().expect("playback handoff");
+                if this.epoch.load(Ordering::Acquire) != generation {continue;}
                 let ready = this
                     .prep
                     .lock()
                     .expect("prep")
                     .as_mut()
                     .and_then(|p| p.ready.take());
-                if let Some((src, ext, gain)) = ready {
+                if let Some((decoder, gain)) = ready {
                     *this.prep.lock().expect("prep") = None;
-                    match player.crossfade_to(src, ext, gain, cf as f32) {
+                    match player.crossfade_decoded(decoder, gain, cf as f32) {
                         Ok(id) => {
                             *this.current_id.lock().expect("current") = Some(id);
                             this.skipped.store(0, Relaxed);
+                            this.recovering.store(false, Ordering::Release);
                             this.announce(ni);
+                            this.trigger_prefetch();
                         }
                         Err(e) => tracing::info!("crossfade failed: {e}"),
                     }
@@ -585,6 +669,11 @@ impl Playback {
             player.set_effects(fx.0.as_ref(), fx.1);
         }
         {
+            let c = self.cable.lock().expect("cable");
+            player.set_cable_fx(c.eq.as_ref(), c.drive, c.gain_db);
+            player.set_cable_device(c.device.as_deref());
+        }
+        {
             let (me, pl) = (Arc::downgrade(self), player.clone());
             let _ = std::thread::Builder::new()
                 .name("playback-next".into())
@@ -603,6 +692,30 @@ impl Playback {
                         continue;
                     };
                     let Some(this) = me.upgrade() else { return };
+                    let _gate = this.handoff.lock().expect("playback handoff");
+                    if let PlayerEvent::Failed { track, position_s, ref error } = ev {
+                        // Only a decoder failure of the *active* voice may restart playback.
+                        // A queued follower might already have taken over in the mixer.
+                        if *this.current_id.lock().expect("current") != Some(track) { continue; }
+                        if this.prep.lock().expect("prep").as_ref().is_some_and(|p|p.after==track && p.queued.is_some()) {continue;}
+                        let (index, id) = {
+                            let q=this.queue.lock().expect("queue");
+                            let Some(item)=q.0.get(q.1) else {continue};
+                            (q.1,item.track.id.clone())
+                        };
+                        let failed = this.resolved_streams.lock().expect("streams").remove(versions::key(&id)).map(|hit|hit.choice);
+                        if let Some(m)=&failed && let Some(provider)=this.providers.lock().expect("providers").iter().find(|p|p.id()==m.provider) {
+                            provider.invalidate(&m.track_id);
+                        }
+                        if this.recovering.load(Ordering::Acquire) {
+                            *this.current_id.lock().expect("current") = None;
+                            this.failure_locked(index, error.clone());
+                        } else {
+                            *this.start_at.lock().expect("start at")=Some((id,position_s));
+                            this.start_locked(index, true, failed);
+                        }
+                        continue;
+                    }
                     // The track queued for a gapless start began: it is the current one now.
                     if let PlayerEvent::Started(id) = ev {
                         let mut prep = this.prep.lock().expect("prep");
@@ -619,7 +732,9 @@ impl Playback {
                             };
                             *this.current_id.lock().expect("current") = Some(id);
                             this.skipped.store(0, std::sync::atomic::Ordering::Relaxed);
+                            this.recovering.store(false, Ordering::Release);
                             this.announce(index);
+                            this.trigger_prefetch();
                         }
                     }
                     if let PlayerEvent::Ended(id) = ev {
@@ -645,7 +760,7 @@ impl Playback {
                                 Repeat::All if i + 1 >= len => 0,
                                 _ => i + 1,
                             };
-                            this.start_index(next);
+                            this.start_locked(next, false, None);
                         }
                     }
                 }
@@ -655,219 +770,51 @@ impl Playback {
         Ok(player)
     }
 
-    /// Finds audio for a catalog track: every ready provider at once (ParallelAudioResolver, AUTO), then a fresh
-    /// stream from the best match that can still give one.
-    fn resolve(&self, track: &drx_catalog::model::Track) -> Result<(AudioStream, f32), String> {
-        let providers = self.providers.lock().expect("providers").clone();
-        let by_id = |id: ProviderId| providers.iter().find(|p| p.id() == id).cloned();
-        // Library rows are `mfb:<catalog id>` (Android FallbackIds); the matches table is keyed by the catalog id.
-        let catalog_id = track
-            .id
-            .strip_prefix("mfb:")
-            .unwrap_or(&track.id)
-            .to_string();
-
-        // 0. In-memory hot stream cache: avoids redundant network calls on replay/skip/prefetch
-        if let Some((stream, gain, at)) = self
-            .resolved_streams
-            .lock()
-            .expect("resolved_streams")
-            .get(&catalog_id)
-        {
-            if at.elapsed() < Duration::from_secs(3600) {
-                return Ok((stream.clone(), *gain));
-            }
+    pub(crate) fn set_pick_mode(&self, mode: PickMode, low: bool) {
+        let mut current = self.pick_mode.lock().expect("pick mode");
+        if *current != (mode, low) {
+            *current = (mode, low);
+            drop(current);
+            self.clear_streams();
         }
-
-        let mut q = AudioQuery::from_track(track);
-        q.catalog_id = Some(catalog_id.clone());
-
-        let remember_stream = |this: &Self, s: &AudioStream, gain: f32| {
-            let mut streams = this.resolved_streams.lock().expect("resolved_streams");
-            if streams.len() > 500 {
-                streams.clear();
-            }
-            streams.insert(
-                catalog_id.clone(),
-                (s.clone(), gain, std::time::Instant::now()),
-            );
-        };
-
-        // 1. A VK track in the library is itself the audio: no search.
-        if let Some(full) = catalog_id.strip_prefix("src:VK:")
-            && let Some(p) = by_id(ProviderId::Vk)
-        {
-            let m = ProviderMatch {
-                provider: ProviderId::Vk,
-                track_id: full.to_string(),
-                title: track.title.clone(),
-                artist: track.artist_names(),
-                duration_ms: Some(track.duration_ms),
-                confidence: 1.0,
-                quality_kbps: None,
-            };
-            if let Ok(Some(s)) = self.handle.block_on(p.stream(&q, &m)) {
-                remember_stream(self, &s, 1.0);
-                return Ok((s, 1.0));
-            }
-        }
-        // 1b. A YouTube song in the library (its id is the video id, as on Android): that video is the audio.
-        if is_youtube_video_id(&catalog_id)
-            && let Some(p) = by_id(ProviderId::Youtube)
-        {
-            let m = ProviderMatch {
-                provider: ProviderId::Youtube,
-                track_id: catalog_id.clone(),
-                title: track.title.clone(),
-                artist: track.artist_names(),
-                duration_ms: Some(track.duration_ms),
-                confidence: 1.0,
-                quality_kbps: None,
-            };
-            if let Ok(Some(s)) = self.handle.block_on(p.stream(&q, &m)) {
-                let gain = drx_audio::dsp::normalization_gain(p.loudness_db(&m.track_id));
-                remember_stream(self, &s, gain);
-                return Ok((s, gain));
-            }
-        }
-        // 2. This session's choice, then the stored matches (the phone's 44k of them came with the backup).
-        let mut known: Vec<ProviderMatch> = Vec::new();
-        if let Some((m, _)) = self
-            .resolved
-            .lock()
-            .expect("resolved")
-            .get(&catalog_id)
-            .cloned()
-        {
-            known.push(m);
-        }
-        known.extend(self.stored_matches(&catalog_id));
-        for m in &known {
-            let Some(p) = by_id(m.provider) else { continue };
-            if let Ok(Some(s)) = self.handle.block_on(p.stream(&q, m)) {
-                {
-                    let mut res = self.resolved.lock().expect("resolved");
-                    if res.len() > 500 {
-                        res.clear();
-                    }
-                    res.insert(catalog_id.clone(), (m.clone(), q.clone()));
-                }
-                let gain = drx_audio::dsp::normalization_gain(p.loudness_db(&m.track_id));
-                remember_stream(self, &s, gain);
-                return Ok((s, gain));
-            }
-        }
-        // 3. Search every ready source at once.
-        let out = self.handle.block_on(drx_resolver::parallel::resolve(
-            &q,
-            &providers,
-            &DEFAULT_ORDER,
-        ));
-        tracing::info!(track = %track.title, report = ?out.report, "audio search");
-        for m in &out.matches {
-            let Some(p) = by_id(m.provider) else { continue };
-            if let Ok(Some(s)) = self.handle.block_on(p.stream(&q, m)) {
-                {
-                    let mut res = self.resolved.lock().expect("resolved");
-                    if res.len() > 500 {
-                        res.clear();
-                    }
-                    res.insert(catalog_id.clone(), (m.clone(), q.clone()));
-                }
-                self.store_matches(&q, &out.matches, m);
-                let gain = drx_audio::dsp::normalization_gain(p.loudness_db(&m.track_id));
-                remember_stream(self, &s, gain);
-                return Ok((s, gain));
-            }
-        }
-        Err(if providers.iter().any(|p| p.is_ready()) {
-            "звук не найден ни в одном источнике".to_string()
-        } else {
-            "нет источников звука".to_string()
-        })
     }
 
-    /// Stored matches for a catalog track, the last winner first, then by confidence.
-    fn stored_matches(&self, catalog_id: &str) -> Vec<ProviderMatch> {
-        let Some(store) = self.store.lock().expect("store").clone() else {
-            return Vec::new();
-        };
-        let id = catalog_id.to_string();
-        store
-            .call_blocking(move |c| {
-                let mut st = c.prepare_cached(
-                    "SELECT provider, providerTrackId, matchedTitle, matchedArtist, confidence, durationMs FROM audio_fallback_match WHERE catalogId = ?1 ORDER BY selected DESC, confidence DESC",
-                )?;
-                let rows = st.query_map([id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?))
-                })?;
-                Ok(rows
-                    .filter_map(Result::ok)
-                    .filter_map(|(p, t, mt, ma, conf, dur)| {
-                        Some(ProviderMatch { provider: ProviderId::from_name(&p)?, track_id: t, title: mt, artist: ma, duration_ms: Some(dur.max(0) as u64), confidence: conf, quality_kbps: None })
-                    })
-                    .collect())
-            })
-            .unwrap_or_default()
+    pub(crate) fn clear_streams(&self) {
+        self.stream_revision.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.cancel_prefetch();
+        self.hint.lock().expect("stream hint").take();
+        self.resolved_streams.lock().expect("streams").clear();
+        self.drop_prep();
     }
 
-    /// Saves what a search found, so the next play (here or, after a backup, on the phone) needs no search.
-    fn store_matches(&self, q: &AudioQuery, matches: &[ProviderMatch], winner: &ProviderMatch) {
-        let Some(store) = self.store.lock().expect("store").clone() else {
-            return;
-        };
-        let (q, matches, winner) = (q.clone(), matches.to_vec(), winner.clone());
-        let _ = store.call_blocking(move |c| {
-            let Some(id) = q.catalog_id.clone() else { return Ok(()) };
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-            let tx = c.transaction()?;
-            tx.execute("UPDATE audio_fallback_match SET selected = 0 WHERE catalogId = ?1", [&id])?;
-            for m in &matches {
-                tx.execute(
-                    "INSERT OR REPLACE INTO audio_fallback_match (catalogId, provider, providerTrackId, matchedTitle, matchedArtist, confidence, title, artists, album, durationMs, isrc, selected, matchedAt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    rusqlite::params![
-                        id, m.provider.name(), m.track_id, m.title, m.artist, m.confidence, q.title, q.artists.join(", "), q.album,
-                        q.duration_ms as i64, q.isrc, (m == &winner) as i64, now
-                    ],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        });
-    }
-
-    /// The audio of a track: its downloaded file when there is one, else the stream (cached as it plays).
-    #[allow(clippy::type_complexity)]
-    fn source_for(
-        &self,
-        p: &Playable,
-    ) -> Result<
-        (
-            Box<dyn drx_audio::decode::ByteSource>,
-            Option<&'static str>,
-            f32,
-        ),
-        String,
-    > {
-        let local = self
-            .downloaded
-            .lock()
-            .expect("downloaded")
-            .get(&p.track.id)
-            .cloned();
-        if let Some((path, ext)) = local
+    /// Hand off an opened decoder, so an empty/invalid file or the first bad
+    /// segment of an HLS playlist is still a recoverable provider failure.
+    fn source_for(&self, p: &Playable, generation: u64, skip: Option<&ProviderMatch>, preparing: bool) -> Result<Source, String> {
+        let local = self.downloaded.lock().expect("downloaded")
+            .get(crate::downloads::canonical_id(&p.track.id).as_ref()).cloned();
+        if (preparing || !self.recovering.load(Ordering::Acquire)) && let Some((path, ext)) = local
             && let Ok(f) = std::fs::File::open(&path)
+            && let Ok(decoder) = Decoder::open(f, static_ext(ext.as_deref()))
         {
-            return Ok((Box::new(f), static_ext(ext.as_deref()), 1.0));
+            return Ok((decoder, 1.0));
         }
-        let file = self.cache_dir.join("audio").join(cache_name(&p.track.id));
-        let (src, ext, gain) = self.stream_into(p, &file)?;
-        let gain = if self.normalize.load(std::sync::atomic::Ordering::Relaxed) {
-            gain
-        } else {
-            1.0
-        };
-        Ok((Box::new(src), ext, gain))
+        let current = || self.epoch.load(Ordering::Acquire) == generation
+            && (!preparing || self.prep.lock().expect("prep").as_ref().is_some_and(|next| next.track_id==p.track.id));
+        self.resolve_while(p, current, skip, |stream, gain| {
+            if !current() { return Err("cancelled".into()); }
+            // One writer per decoder, including rapid skips/retries of the same id.
+            static OPEN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let file = self.cache_dir.join("audio").join(format!("play-{}-{}.tmp",std::process::id(),OPEN_ID.fetch_add(1,Ordering::Relaxed)));
+            let result = self.open_stream(stream, gain, &file);
+            let (mut src, ext, gain) = match result {
+                Ok(opened) => opened,
+                Err(e) => {let _ = std::fs::remove_file(file);return Err(e);}
+            };
+            src.discard_on_drop();
+            if !current() { return Err("cancelled".into()); }
+            let decoder = Decoder::open(src, ext).map_err(|e|e.to_string())?;
+            Ok((decoder, if self.normalize.load(Ordering::Relaxed) { gain } else { 1.0 }))
+        })
     }
 
     /// Opens a track's stream, written into `file` as it comes (playback cache, or a download's file).
@@ -875,25 +822,22 @@ impl Playback {
         &self,
         p: &Playable,
         file: &std::path::Path,
+        active: impl Fn() -> bool,
     ) -> Result<(CachedSource, Option<&'static str>, f32), String> {
-        let file = file.to_path_buf();
-        let (url, ua, gain) = match p.url.clone() {
-            Some(u) => (
-                u,
-                p.track
-                    .id
-                    .starts_with("src:VK:")
-                    .then_some(drx_catalog::vk::CLIENT_USER_AGENT),
-                1.0,
-            ),
-            None => {
-                let (s, g) = self.resolve(&p.track)?;
-                (s.url, s.user_agent, g)
-            }
-        };
+        self.resolve_while(p, active, None, |stream, gain| self.open_stream(stream, gain, file))
+    }
+
+    fn open_stream(
+        &self,
+        stream: &AudioStream,
+        gain: f32,
+        file: &std::path::Path,
+    ) -> Result<(CachedSource, Option<&'static str>, f32), String> {
+        let url = stream.url.clone();
+        let ua = stream.user_agent;
         if url.contains(".m3u8") {
             // VK: try the MP3 next to the HLS playlist first (as Android), else play the HLS itself.
-            let mp3 = drx_catalog::vk::to_mp3_url(&url);
+            let mp3 = if ua == Some(drx_catalog::vk::CLIENT_USER_AGENT) { drx_catalog::vk::to_mp3_url(&url) } else { url.clone() };
             if mp3 != url {
                 let opener = Arc::new(HttpOpener {
                     http: self.http.clone(),
@@ -901,7 +845,7 @@ impl Playback {
                     url: mp3,
                     user_agent: ua,
                 });
-                if let Ok(src) = CachedSource::start(opener, &file) {
+                if let Ok(src) = CachedSource::start(opener, file) {
                     return Ok((src, Some("mp3"), gain));
                 }
             }
@@ -914,7 +858,7 @@ impl Playback {
                 String::from_utf8_lossy(&fetcher.get(&url).map_err(|e| e.to_string())?).to_string();
             let playlist = parse_media_playlist(&text, &url)?;
             let opener = Arc::new(HlsOpener { fetcher, playlist });
-            let src = CachedSource::start(opener, &file).map_err(|e| e.to_string())?;
+            let src = CachedSource::start(opener, file).map_err(|e| e.to_string())?;
             return Ok((src, None, gain));
         }
         let opener = Arc::new(HttpOpener {
@@ -924,7 +868,7 @@ impl Playback {
             user_agent: ua,
         });
         Ok((
-            CachedSource::start(opener, &file).map_err(|e| e.to_string())?,
+            CachedSource::start(opener, file).map_err(|e| e.to_string())?,
             None,
             gain,
         ))
@@ -932,7 +876,44 @@ impl Playback {
 
     /// Plays `list` from `index` (the queue becomes this list).
     /// Plays `list` from `index`. With shuffle on, that track plays first and the rest follow in random order.
+    pub(crate) fn begin_personal(&self) -> u64 {
+        let mut ticket = 0;
+        self.personal.send_modify(|g| { *g = (*g + 1) | 1; ticket = *g; });
+        ticket
+    }
+
+    pub(crate) fn finish_personal(&self, ticket: u64) {
+        self.personal.send_if_modified(|g| {
+            if *g != ticket { return false; }
+            *g += 1;
+            true
+        });
+    }
+
+    pub(crate) fn personal_push(self: &Arc<Self>, ticket:u64, tracks:Vec<Track>, first:bool) -> bool {
+        let items:Vec<_> = tracks.into_iter().map(|track| Playable {track,url:None}).collect();
+        let guard = self.personal.borrow();
+        if *guard != ticket { return false; }
+        if first {
+            self.install_list(items,0);
+        } else {
+            // Serialize late arrivals with Ended / Next. A manual pause never sets this flag.
+            let _gate = self.handoff.lock().expect("playback handoff");
+            let next = self.queue.lock().expect("queue").0.len();
+            self.append(items);
+            if self.waiting_for_more.swap(false, Ordering::AcqRel) {
+                self.start_locked(next,false,None);
+            }
+        }
+        true
+    }
+
     pub fn play_list(self: &Arc<Self>, list: Vec<Playable>, index: usize) {
+        self.personal.send_modify(|g| *g = (*g | 1) + 1);
+        self.install_list(list,index);
+    }
+
+    fn install_list(self: &Arc<Self>, list: Vec<Playable>, index: usize) {
         if self.now.borrow().shuffle && index < list.len() {
             let mut rest = list.clone();
             let first = rest.remove(index);
@@ -1077,7 +1058,20 @@ impl Playback {
             .map(|(_, s)| *s)
     }
 
-    /// The whole queue and the playing index (the queue panel).
+    /// Only clone the requested slice. The returned cursor is relative to that slice.
+    pub(crate) fn queue_window(&self, before: usize, limit: usize) -> (Vec<Track>, usize, usize) {
+        let q = self.queue.lock().expect("queue");
+        let len = q.0.len();
+        let start = if before == 0 { q.1.min(len) } else { q.1.saturating_sub(before).min(len.saturating_sub(limit)) };
+        let end = start.saturating_add(limit).min(len);
+        (q.0[start..end].iter().map(|p| p.track.clone()).collect(), q.1 - start, len - end)
+    }
+
+    pub(crate) fn queue_position(&self) -> (usize, usize) {
+        let q = self.queue.lock().expect("queue");
+        (q.1, q.0.len())
+    }
+
     pub fn queue_snapshot(&self) -> (Vec<Track>, usize) {
         let q = self.queue.lock().expect("queue");
         (q.0.iter().map(|p| p.track.clone()).collect(), q.1)
@@ -1085,7 +1079,9 @@ impl Playback {
 
     fn queue_changed(&self) {
         let up = self.upcoming();
+        let index = self.queue.lock().expect("queue").1;
         self.now.send_modify(|n| {
+            if n.index.is_some() { n.index = Some(index); }
             n.upcoming = up;
             n.queue_rev += 1;
         });
@@ -1137,16 +1133,13 @@ impl Playback {
 
     /// The YouTube video a track plays from: its own id, or the resolver's YouTube match (None for other sources).
     pub fn youtube_id_of(&self, t: &Track) -> Option<String> {
-        if is_youtube_video_id(&t.id) {
-            return Some(t.id.clone());
+        let key = versions::key(&t.id);
+        let streams = self.resolved_streams.lock().expect("streams");
+        match streams.get(key) {
+            Some(s) if s.choice.provider == ProviderId::Youtube => Some(s.choice.track_id.clone()),
+            None if is_youtube_video_id(key) => Some(key.to_owned()),
+            _ => None,
         }
-        let cid = t.id.strip_prefix("mfb:").unwrap_or(&t.id);
-        self.resolved
-            .lock()
-            .expect("resolved")
-            .get(cid)
-            .filter(|(m, _)| m.provider == ProviderId::Youtube)
-            .map(|(m, _)| m.track_id.clone())
     }
 
     /// Adds tracks at the end of the queue (the endless radio after the last track).
@@ -1166,6 +1159,8 @@ impl Playback {
 
     /// Everything after the playing track goes.
     pub fn queue_clear_upcoming(&self) {
+        self.waiting_for_more.store(false, Ordering::Release);
+        self.personal.send_modify(|g| *g = (*g | 1) + 1);
         {
             let mut q = self.queue.lock().expect("queue");
             let keep = (q.1 + 1).min(q.0.len());
@@ -1190,12 +1185,22 @@ impl Playback {
     }
 
     fn start_index(self: &Arc<Self>, index: usize) {
-        // Fast path: if the target track is already queued in the audio player, promote it instantly (0 ms latency)!
+        let _gate = self.handoff.lock().expect("playback handoff");
+        self.start_locked(index, false, None);
+    }
+
+    /// The caller holds handoff. Opening the decoder is deliberately outside it.
+    fn start_locked(self: &Arc<Self>, index: usize, retry: bool, failed: Option<ProviderMatch>) {
+        self.waiting_for_more.store(false, Ordering::Release);
+        let generation = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.recovering.store(retry,Ordering::Release);
+        self.cancel_prefetch();
+        // A replaced queue can reuse the same index with a completely different track.
         {
             let mut prep = self.prep.lock().expect("prep");
             if let Some(p) = prep.as_mut() {
-                if p.index == index && p.queued.is_some() {
-                    let _qid = p.queued.take().unwrap();
+                if p.index == index && p.queued.is_some()
+                    && self.queue.lock().expect("queue").0.get(index).is_some_and(|item|item.track.id == p.track_id) {
                     *prep = None;
                     drop(prep);
                     if let Ok(player) = self.player() {
@@ -1214,32 +1219,16 @@ impl Playback {
         // Clear current_id BEFORE stopping so any Ended event from the stopped track is ignored
         *self.current_id.lock().expect("current") = None;
         // Stop current audio immediately so old sound does not linger while new stream is resolving
-        if let Ok(player) = self.player() {
+        if let Some(player) = self.player.lock().expect("player lock").as_ref() {
             player.stop();
         }
-        // Increment the generation: any older thread that finishes after us is stale.
-        let generation = self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let Some(item) = self.announce(index) else {
+            self.waiting_for_more.store(true, Ordering::Release);
             return;
         };
         let this = self.clone();
         // Opening a stream does network round-trips; never on the UI thread.
-        std::thread::spawn(move || this.open_and_play(item, index, generation));
-    }
-
-    /// Prefetches and caches the stream URL for the next track in the background so that transitions and skips are instant.
-    pub fn trigger_prefetch(self: &Arc<Self>) {
-        let Some((_ni, _cur, next)) = self.natural_next() else {
-            return;
-        };
-        let this = self.clone();
-        let track = next.track.clone();
-        self.handle.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            tokio::task::spawn_blocking(move || {
-                let _ = this.resolve(&track);
-            });
-        });
+        std::thread::spawn(move || this.open_and_play(item, generation, failed));
     }
 
     /// Makes `index` the playing entry for everyone (queue, now playing, lyrics) without touching the sound.
@@ -1297,91 +1286,70 @@ impl Playback {
         Some(item)
     }
 
-    fn open_and_play(self: &Arc<Self>, item: Playable, index: usize, generation: u64) {
-        let this = self;
-        // Stale check #1: a newer start_index already fired — abort.
-        if this.epoch.load(std::sync::atomic::Ordering::SeqCst) != generation {
-            return;
-        }
-        {
-            let res = this.source_for(&item).and_then(|(src, ext, gain)| {
-                // Stale check #2: right before opening the player.
-                if this.epoch.load(std::sync::atomic::Ordering::SeqCst) != generation {
-                    return Err("cancelled".into());
-                }
-                let player = this.player()?;
-                // A position picked before the track started (only for this very track).
-                let at = this
-                    .start_at
-                    .lock()
-                    .expect("start at")
-                    .take()
-                    .filter(|(id, _)| *id == item.track.id)
-                    .map_or(0.0, |(_, s)| s);
-                // Opening a stream in the middle can be refused (YouTube answers a cold ranged request with 403):
-                // start from the top and jump once the sound runs.
-                player.play(src, ext, 0.0, gain).map(|id| (id, at, player))
-            });
-            match res {
-                Ok((id, at, player)) => {
-                    // Stale check #3: after play() returned, before updating state.
-                    if this.epoch.load(std::sync::atomic::Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    *this.current_id.lock().expect("current") = Some(id);
-                    this.skipped.store(0, std::sync::atomic::Ordering::Relaxed);
-                    this.trigger_prefetch();
-                    if at > 0.5 {
-                        for _ in 0..100 {
-                            let c = player.clock();
-                            if c.track == Some(id) && c.playing {
-                                player.seek(at);
-                                break;
-                            }
-                            if *this.current_id.lock().expect("current") != Some(id) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Stale error: do NOT skip forward.
-                    if this.epoch.load(std::sync::atomic::Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    tracing::warn!("cannot play {}: {e}", item.track.id);
-                    use std::sync::atomic::Ordering::Relaxed;
-                    let more = {
-                        let q = this.queue.lock().expect("queue");
-                        q.1 == index && index + 1 < q.0.len()
-                    };
-                    let skip = this.skip_on_error.load(Relaxed)
-                        && more
-                        && this.skipped.fetch_add(1, Relaxed) < 5;
-                    this.now.send_modify(|n| {
-                        n.playing = skip;
-                        n.error = Some(e);
-                    });
-                    if skip {
-                        this.start_index(index + 1);
-                    } else {
-                        this.skipped.store(0, Relaxed);
-                    }
-                }
+    fn open_and_play(self: &Arc<Self>, item: Playable, generation: u64, failed: Option<ProviderMatch>) {
+        if self.epoch.load(Ordering::Acquire) != generation { return; }
+        let source = self.source_for(&item, generation, failed.as_ref(), false);
+        if self.epoch.load(Ordering::Acquire) != generation {return;}
+        let ready = source.and_then(|(decoder,gain)| Ok((decoder, gain, self.player()?)));
+        // A skip may have happened inside Decoder::open or while opening the device.
+        // No obsolete voice can enter the mixer after a newer handoff.
+        let _gate = self.handoff.lock().expect("playback handoff");
+        if self.epoch.load(Ordering::Acquire) != generation {return;}
+        let result = ready.and_then(|(decoder,gain,player)|{
+            player.play_decoded(decoder,0.0,gain).map(|id|(id,player))
+        });
+        match result {
+            Ok((id,player)) => {
+                *self.current_id.lock().expect("current") = Some(id);
+                self.skipped.store(0, Ordering::Relaxed);
+                let at = self.start_at.lock().expect("start at").take()
+                    .filter(|(track,_)|*track == item.track.id).map_or(0.0,|(_,at)|at);
+                // Seeking is an asynchronous decoder command. Send it to this voice
+                // under the gate, so it cannot jump a track selected meanwhile.
+                if at > 0.5 {player.seek(at);}
+                self.trigger_prefetch();
+            }
+            Err(e) => {
+                let current=self.queue.lock().expect("queue").1;
+                self.failure_locked(current, e);
             }
         }
     }
 
+    fn failure_locked(self:&Arc<Self>, index: usize, error: String) {
+        let more = {
+            let q = self.queue.lock().expect("queue");
+            q.1 == index && index + 1 < q.0.len()
+        };
+        let skip = self.skip_on_error.load(Ordering::Relaxed)
+            && more && self.skipped.fetch_add(1, Ordering::Relaxed) < 5;
+        self.now.send_modify(|n| {
+            n.playing = skip;
+            n.error = Some(error);
+        });
+        if skip {
+            self.start_locked(index + 1, false, None);
+        } else {
+            self.skipped.store(0, Ordering::Relaxed);
+        }
+    }
+
     pub fn toggle(self: &Arc<Self>) {
+        let _gate = self.handoff.lock().expect("playback handoff");
         // The queue restored after launch: nothing is loaded yet, «play» starts its track (where it was left).
         if self.current_id.lock().expect("current").is_none() {
             let (has, i) = {
                 let q = self.queue.lock().expect("queue");
                 (q.1 < q.0.len(), q.1)
             };
-            if has && !self.now.borrow().playing {
-                self.start_index(i);
+            let playing = self.now.borrow().playing;
+            if playing {
+                // A pause during slow initial buffering cancels this request.
+                self.epoch.fetch_add(1,Ordering::AcqRel);
+                self.cancel_prefetch();
+                self.now.send_modify(|n|n.playing=false);
+            } else if has {
+                self.start_locked(i,false,None);
             }
             return;
         }
@@ -1390,11 +1358,13 @@ impl Playback {
         };
         let playing = self.now.borrow().playing;
         if playing {
-            p.pause()
+            self.cancel_prefetch();
+            p.pause();
         } else {
-            p.resume()
+            p.resume();
         }
         self.now.send_modify(|n| n.playing = !playing);
+        if !playing { self.trigger_prefetch(); }
     }
 
     pub fn next(self: &Arc<Self>) {
@@ -1512,6 +1482,21 @@ fn static_ext(ext: Option<&str>) -> Option<&'static str> {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+
+    #[test]
+    fn rejects_empty_text_and_ignored_seek_responses_before_caching() {
+        for (status, len, mime, from) in [
+            (204,None,None,0),
+            (200,Some(0),Some("audio/webm"),0),
+            (200,Some(30),Some(" TeXt/HTML; charset=utf-8"),0),
+            (200,None,Some("text/plain"),0),
+            (206,None,Some("application/problem+JSON"),0),
+            (206,None,Some("application/xml; charset=utf-8"),0),
+            (200,Some(30),Some("audio/mpeg"),8),
+        ] {assert!(validate_audio_response(status,len,mime,from).is_err());}
+        assert!(validate_audio_response(200,None,None,0).is_ok());
+        assert!(validate_audio_response(206,Some(10),Some("application/octet-stream"),50).is_ok());
+    }
 
     #[test]
     fn shuffle_keeps_every_item() {

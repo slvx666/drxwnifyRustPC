@@ -15,11 +15,12 @@
 use drx_core::db::{self, SchemaState};
 use drx_core::keys;
 use drx_core::paths::{Profile, write_atomic};
-use drx_core::prefs::Prefs;
+use drx_core::prefs::{PrefValue, Prefs};
 use drx_core::secrets::{self, Vault};
 use drx_core::shared_prefs::SharedPrefs;
+use drx_core::vk_exclusions::{self as vk, Exclusions};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -59,7 +60,12 @@ pub struct BackupPreview {
     pub songs: i64,
     pub playlists: i64,
     pub history_events: i64,
+    pub has_settings: bool,
     pub accounts: Accounts,
+    pub saved_vk: usize,
+    pub excluded_vk: usize,
+    pub has_exclusion_list: bool,
+    pub choices: RestoreChoices,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -83,14 +89,14 @@ fn skip_shared_prefs(name: &str) -> bool {
 fn safe_entry(name: &str) -> Option<&str> {
     let ok = !name.is_empty()
         && !name.starts_with('/')
-        && !name.starts_with('\\')
+        && !name.contains('\\')
         && !name.contains(':')
         && !name.split(['/', '\\']).any(|p| p == ".." || p == ".");
     ok.then_some(name)
 }
 
 fn non_empty(p: &Prefs, key: &str) -> bool {
-    p.get_str(key).is_some_and(|s| !s.is_empty())
+    p.get_str(key).is_some_and(|s| !s.trim().is_empty())
 }
 
 fn accounts_from(prefs: &Prefs, friends: Option<&SharedPrefs>) -> Accounts {
@@ -114,11 +120,14 @@ fn accounts_from(prefs: &Prefs, friends: Option<&SharedPrefs>) -> Accounts {
             keys::yandex::USERNAME,
             "Yandex",
         ),
-        vk: name(
-            non_empty(prefs, keys::vk::ACCESS_TOKEN),
-            keys::vk::USER_ID,
-            "VK",
-        ),
+        vk: non_empty(prefs, keys::vk::ACCESS_TOKEN).then(|| {
+            prefs
+                .get_str(keys::vk::USER_ID)
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&id| id > 0)
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "VK".to_owned())
+        }),
         youtube: name(
             non_empty(prefs, keys::youtube::COOKIE),
             keys::youtube::ACCOUNT_NAME,
@@ -130,14 +139,30 @@ fn accounts_from(prefs: &Prefs, friends: Option<&SharedPrefs>) -> Accounts {
     }
 }
 
+trait ArchiveReader: Read + Seek {}
+impl<T: Read + Seek> ArchiveReader for T {}
+
+fn is_snapshot(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dpapi"))
+}
+
 struct Archive {
-    zip: zip::ZipArchive<File>,
+    zip: zip::ZipArchive<Box<dyn ArchiveReader>>,
 }
 
 impl Archive {
     fn open(path: &Path) -> Result<Self> {
-        let zip = zip::ZipArchive::new(File::open(path)?)
-            .map_err(|e| BackupError::NotABackup(e.to_string()))?;
+        let input: Box<dyn ArchiveReader> = if is_snapshot(path) {
+            // Keep the decrypted copy in memory, never next to the snapshot.
+            Box::new(Cursor::new(secrets::unprotect_bytes(&std::fs::read(
+                path,
+            )?)?))
+        } else {
+            Box::new(File::open(path)?)
+        };
+        let zip =
+            zip::ZipArchive::new(input).map_err(|e| BackupError::NotABackup(e.to_string()))?;
         Ok(Self { zip })
     }
     fn names(&self) -> Vec<String> {
@@ -152,8 +177,20 @@ impl Archive {
             Err(zip::result::ZipError::FileNotFound) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let mut buf = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut buf)?;
+        // Only settings/XML are read into memory. Databases and covers are streamed.
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        if f.size() > LIMIT {
+            return Err(BackupError::NotABackup(
+                "слишком большой файл настроек".into(),
+            ));
+        }
+        let mut buf = Vec::with_capacity(f.size().min(128 * 1024) as usize);
+        (&mut f).take(LIMIT + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > LIMIT {
+            return Err(BackupError::NotABackup(
+                "слишком большой файл настроек".into(),
+            ));
+        }
         Ok(Some(buf))
     }
     fn extract_to(&mut self, name: &str, dest: &Path) -> Result<bool> {
@@ -183,6 +220,10 @@ fn check_db(path: &Path) -> Result<(i64, i64, i64)> {
             ));
         }
     }
+    let integrity: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        return Err(BackupError::NotABackup("повреждена база библиотеки".into()));
+    }
     let count = |t: &str| {
         conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| {
             r.get::<_, i64>(0)
@@ -191,30 +232,166 @@ fn check_db(path: &Path) -> Result<(i64, i64, i64)> {
     Ok((count("song")?, count("playlist")?, count("event")?))
 }
 
-/// Reads a backup without changing anything: database version, counts and which accounts it carries.
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new(root: &Path) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(root)?;
+        let name = format!(
+            ".restore-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = root.join(name);
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Validate exactly the preference files we will install. Preview can discard
+/// unrelated XML immediately, even for an archive with a large chat cache.
+fn visit_shared(a: &mut Archive, mut visit: impl FnMut(&str, SharedPrefs)) -> Result<()> {
+    for entry in a.names() {
+        let Some(file) = safe_entry(&entry).and_then(|s| s.strip_prefix("shared_prefs/")) else {
+            continue;
+        };
+        let Some(name) = file.strip_suffix(".xml") else {
+            continue;
+        };
+        if name.is_empty() || name.contains('/') || skip_shared_prefs(name) {
+            continue;
+        }
+        let data = a
+            .read(&entry)?
+            .ok_or_else(|| BackupError::NotABackup("файл настроек недоступен".into()))?;
+        let text = std::str::from_utf8(&data)
+            .map_err(|_| BackupError::NotABackup("повреждена кодировка настроек".into()))?;
+        visit(name, SharedPrefs::parse(text)?);
+    }
+    Ok(())
+}
+
+/// Reads a backup without changing the active database. Preview sidecars stay in a unique scratch folder.
 pub fn preview(backup: &Path, scratch: &Path) -> Result<BackupPreview> {
     let mut a = Archive::open(backup)?;
-    let db_path = scratch.join("preview-song.db");
+    let dir = Scratch::new(scratch)?;
+    let db_path = dir.0.join("song.db");
     if !a.extract_to("song.db", &db_path)? {
-        return Err(BackupError::NotABackup("no song.db inside".into()));
+        return Err(BackupError::NotABackup("нет song.db".into()));
     }
-    let counts = check_db(&db_path);
-    let _ = std::fs::remove_file(&db_path);
-    let (songs, playlists, history_events) = counts?;
-    let prefs = match a.read("settings.preferences_pb")? {
-        Some(b) => Prefs::decode(&b)?,
-        None => Prefs::default(),
+    let (songs, playlists, history_events) = check_db(&db_path)?;
+    let raw = a.read("settings.preferences_pb")?;
+    let has_settings = raw.is_some();
+    let prefs = raw
+        .as_deref()
+        .map(Prefs::decode)
+        .transpose()?
+        .unwrap_or_default();
+    let (mut friends, mut sp, mut owners, mut saved) = (
+        None,
+        SharedPrefs::default(),
+        SharedPrefs::default(),
+        SharedPrefs::default(),
+    );
+    visit_shared(&mut a, |name, p| match name {
+        keys::sp::FRIENDS => friends = Some(p),
+        vk::FILE => sp = p,
+        "like_owners" => owners = p,
+        vk::COPIES => saved = p,
+        _ => {}
+    })?;
+    let accounts = accounts_from(&prefs, friends.as_ref());
+    let groups = vk::copy_groups(&saved, &prefs);
+    let exclusions = Exclusions::read(&sp, &prefs).with_groups(&groups);
+    let has_exclusion_list = accounts.vk.is_some()
+        && (sp.get_i64("version").is_some_and(|v| v >= 1) || exclusions.count() > 0);
+    let main = accounts
+        .choices()
+        .find(|(k, _)| Some(*k) == prefs.get_str(vk::PRIMARY))
+        .or_else(|| accounts.choices().next())
+        .map(|(k, _)| k.to_string());
+    let saved_vk = if accounts.vk.is_some() {
+        let (c, _) = db::open_read_only(&db_path)?;
+        let owner = vk::owner_tag(&prefs);
+        let mut st = c.prepare(&format!(
+            "SELECT vk_id,song_id FROM ({}) WHERE vk_id IS NOT NULL",
+            vk::SAVED_VK
+        ))?;
+        let mut keys = std::collections::HashSet::new();
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, song) = row?;
+            if !vk::belongs_to(&owners, &song, &owner) {
+                continue;
+            }
+            if !exclusions.contains(&id)
+                && let Some(base) = vk::group_key(&id, &groups)
+            {
+                keys.insert(base);
+            }
+        }
+        keys.len()
+    } else {
+        0
     };
-    let friends = match a.read("shared_prefs/friends.xml")? {
-        Some(b) => Some(SharedPrefs::parse(&String::from_utf8_lossy(&b))?),
-        None => None,
+    // An older phone has no deletion log. Present the actual saved rows instead of guessing
+    // which of the other tracks the owner deleted. The user can opt in to a fresh VK read.
+    let saved_vk_only = accounts.vk.is_some() && prefs.get_bool(vk::ONLY_SAVED).unwrap_or(true);
+    let excluded_vk = if accounts.vk.is_some() {
+        exclusions.count()
+    } else {
+        0
     };
+    // An explicit rollback of the internal Windows snapshot restores its view.
+    // External imports always offer to skip previously removed songs by default.
+    let show_removed_vk = accounts.vk.is_some()
+        && is_snapshot(backup)
+        && prefs.get_bool(vk::SHOW_REMOVED).unwrap_or(false);
     Ok(BackupPreview {
         songs,
         playlists,
         history_events,
-        accounts: accounts_from(&prefs, friends.as_ref()),
+        has_settings,
+        accounts,
+        saved_vk,
+        excluded_vk,
+        has_exclusion_list,
+        choices: RestoreChoices {
+            main,
+            saved_vk_only,
+            show_removed_vk,
+        },
     })
+}
+
+/// These options affect the view of VK My Music, never other playlists or remote accounts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreChoices {
+    pub main: Option<String>,
+    pub saved_vk_only: bool,
+    pub show_removed_vk: bool,
+}
+
+impl Accounts {
+    pub fn choices(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        [
+            ("SPOTIFY", "Spotify", self.spotify.is_some()),
+            ("YANDEX", "Яндекс Музыка", self.yandex.is_some()),
+            ("VK", "ВКонтакте", self.vk.is_some()),
+        ]
+        .into_iter()
+        .filter(|x| x.2)
+        .map(|(key, label, _)| (key, label))
+    }
 }
 
 /// Options for [`import_android_backup`].
@@ -230,7 +407,15 @@ pub fn import_android_backup(
     profile: &Profile,
     opts: &ImportOptions,
 ) -> Result<ImportReport> {
-    profile.ensure_dirs()?;
+    import_selected(backup, profile, opts, None)
+}
+
+pub fn import_selected(
+    backup: &Path,
+    profile: &Profile,
+    opts: &ImportOptions,
+    choices: Option<&RestoreChoices>,
+) -> Result<ImportReport> {
     let mut a = Archive::open(backup)?;
     let names = a.names();
     if !names.iter().any(|n| n == "song.db") {
@@ -238,34 +423,15 @@ pub fn import_android_backup(
     }
 
     // 1. Database: extract next to the profile and check it before touching anything.
-    let staging = profile.root().join(".import");
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)?;
-    let staged_db = staging.join("song.db");
+    let staging = Scratch::new(profile.root())?;
+    let staged = Profile::at(staging.0.join("new"));
+    staged.ensure_dirs()?;
+    let staged_db = staged.song_db();
     a.extract_to("song.db", &staged_db)?;
     check_db(&staged_db)?;
 
-    // 2. Snapshot of the current profile, if there is one.
     let mut report = ImportReport::default();
-    if profile.song_db().exists() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
-        // The snapshot holds secrets, so it is stored encrypted for the current user.
-        let plain = profile
-            .snapshots_dir()
-            .join(format!(".before-import-{stamp}.tmp"));
-        create_backup(profile, &plain)?;
-        let snap = profile
-            .snapshots_dir()
-            .join(format!("before-import-{stamp}.backup.dpapi"));
-        write_atomic(&snap, &secrets::protect_bytes(&std::fs::read(&plain)?)?)?;
-        std::fs::remove_file(&plain)?;
-        report.snapshot = Some(snap);
-    }
-
-    // 3. Settings.
+    // 2. Settings.
     let mut prefs = match a.read("settings.preferences_pb")? {
         Some(b) => Prefs::decode(&b)?,
         None => Prefs::default(),
@@ -276,21 +442,9 @@ pub fn import_android_backup(
         }
     }
 
-    // 4. SharedPreferences: parse all first, so a broken file aborts before anything is replaced.
+    // 3. SharedPreferences: parse all first, so a broken file aborts before anything is replaced.
     let mut sp_files: Vec<(String, SharedPrefs)> = Vec::new();
-    for n in &names {
-        let Some(rel) = safe_entry(n) else { continue };
-        let Some(file) = rel.strip_prefix("shared_prefs/") else {
-            continue;
-        };
-        let Some(name) = file.strip_suffix(".xml") else {
-            continue;
-        };
-        if name.contains('/') || skip_shared_prefs(name) {
-            continue;
-        }
-        let bytes = a.read(n)?.unwrap_or_default();
-        let mut sp = SharedPrefs::parse(&String::from_utf8_lossy(&bytes))?;
+    visit_shared(&mut a, |name, mut sp| {
         if name == keys::sp::CHAT {
             let before = sp.values.len();
             sp.values
@@ -298,12 +452,26 @@ pub fn import_android_backup(
             report.chat_cursors_reset = before - sp.values.len();
         }
         sp_files.push((name.to_string(), sp));
-    }
+    })?;
     let friends = sp_files
         .iter()
         .find(|(n, _)| n == keys::sp::FRIENDS)
         .map(|(_, s)| s);
     report.accounts = accounts_from(&prefs, friends);
+    if let Some(choices) = choices {
+        if let Some(main) = &choices.main {
+            if !report.accounts.choices().any(|(key, _)| key == main) {
+                return Err(BackupError::NotABackup(
+                    "выбранного аккаунта нет в копии".into(),
+                ));
+            }
+            prefs.set(vk::PRIMARY, PrefValue::String(main.clone()));
+        }
+        if report.accounts.vk.is_some() {
+            prefs.set(vk::ONLY_SAVED, PrefValue::Bool(choices.saved_vk_only));
+            prefs.set(vk::SHOW_REMOVED, PrefValue::Bool(choices.show_removed_vk));
+        }
+    }
 
     // Secrets leave the plain files and go to the encrypted vault (the import replaces the old vault too).
     let mut vault = Vault::default();
@@ -312,34 +480,13 @@ pub fn import_android_backup(
         vault.take_from_shared(name, sp);
     }
 
-    // 5. Replace. The database goes last-but-one so a failure before it leaves the old data in place.
-    for ext in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(profile.root().join(format!("song.db{ext}")));
-    }
-    if profile.song_db().exists() {
-        std::fs::remove_file(profile.song_db())?;
-    }
-    std::fs::rename(&staged_db, profile.song_db())?;
-    vault.save(profile)?;
-    write_atomic(&profile.prefs_pb(), &prefs.encode())?;
-
-    for e in std::fs::read_dir(profile.shared_prefs_dir())? {
-        let p = e?.path();
-        if p.extension().is_some_and(|x| x == "xml") {
-            std::fs::remove_file(p)?;
-        }
-    }
+    // Finish the entire replacement, including the vault and covers, away from the live profile.
+    vault.save(&staged)?;
+    write_atomic(&staged.prefs_pb(), &prefs.encode())?;
     for (name, sp) in &sp_files {
-        write_atomic(&profile.shared_prefs(name), sp.to_xml().as_bytes())?;
+        write_atomic(&staged.shared_prefs(name), sp.to_xml().as_bytes())?;
     }
     report.shared_prefs_files = sp_files.len();
-
-    for e in std::fs::read_dir(profile.covers_dir())? {
-        let p = e?.path();
-        if p.is_file() {
-            std::fs::remove_file(p)?;
-        }
-    }
     for n in &names {
         let Some(rel) = safe_entry(n) else { continue };
         let Some(file) = rel.strip_prefix("covers/") else {
@@ -348,11 +495,78 @@ pub fn import_android_backup(
         if file.is_empty() || file.contains('/') {
             continue;
         }
-        if a.extract_to(n, &profile.covers_dir().join(file))? {
+        if a.extract_to(n, &staged.covers_dir().join(file))? {
             report.covers += 1;
         }
     }
-    let _ = std::fs::remove_dir_all(&staging);
+    profile.ensure_dirs()?;
+    // 5. Snapshot of the current profile, if there is one.
+    if profile.song_db().try_exists()? {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        // The snapshot holds secrets, so it is stored encrypted for the current user.
+        let plain = write_archive(profile, Cursor::new(Vec::new()))?.into_inner();
+        let snap = profile
+            .snapshots_dir()
+            .join(format!("before-import-{stamp}.backup.dpapi"));
+        write_atomic(&snap, &secrets::protect_bytes(&plain)?)?;
+        report.snapshot = Some(snap);
+    }
+
+    // Same-volume renames. Keep the previous files until every move succeeded.
+    let previous = staging.0.join("previous");
+    std::fs::create_dir(&previous)?;
+    let mut saved = Vec::new();
+    let mut installed = Vec::new();
+    let swapped = (|| -> std::io::Result<()> {
+        for name in [
+            "song.db-wal",
+            "song.db-shm",
+            "song.db",
+            "settings.preferences_pb",
+            "secrets.dat",
+            "shared_prefs",
+            "covers",
+            "home_feed.json",
+            "pc_queue.json",
+        ] {
+            let path = profile.root().join(name);
+            if path.try_exists()? {
+                std::fs::rename(&path, previous.join(name))?;
+                saved.push(name);
+            }
+            let new = staged.root().join(name);
+            if new.try_exists()? {
+                std::fs::rename(new, &path)?;
+                installed.push(name);
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = swapped {
+        let mut incomplete = false;
+        for name in installed.into_iter().rev() {
+            incomplete |=
+                std::fs::rename(profile.root().join(name), staged.root().join(name)).is_err();
+        }
+        for name in saved.into_iter().rev() {
+            incomplete |= std::fs::rename(previous.join(name), profile.root().join(name)).is_err();
+        }
+        if incomplete {
+            // Never remove files we could not return. The encrypted snapshot is also retained.
+            std::mem::forget(staging);
+            return Err(BackupError::Io(std::io::Error::other(format!(
+                "{e}. Копия профиля: {}",
+                previous.display()
+            ))));
+        }
+        if let Some(snapshot) = report.snapshot {
+            let _ = std::fs::remove_file(snapshot);
+        }
+        return Err(e.into());
+    }
     tracing::info!(
         shared_prefs = report.shared_prefs_files,
         covers = report.covers,
@@ -364,64 +578,80 @@ pub fn import_android_backup(
 
 /// Writes the profile as an Android-compatible backup (SYS-200). The phone can restore it.
 pub fn create_backup(profile: &Profile, out: &Path) -> Result<()> {
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // Merge the WAL into the main file, as Android does with checkpoint() before zipping.
-    if profile.song_db().exists() {
-        let conn = rusqlite::Connection::open(profile.song_db())?;
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-    }
-    let vault = Vault::load(profile)?;
-    let tmp = out.with_extension("partial");
-    {
-        let mut zw = zip::ZipWriter::new(File::create(&tmp)?);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        // Settings and SharedPreferences get their secrets back, so the phone restores sessions and the friends key.
-        let mut prefs = match std::fs::read(profile.prefs_pb()) {
-            Ok(b) => Prefs::decode(&b)?,
-            Err(_) => Prefs::default(),
-        };
-        vault.restore_into_prefs(&mut prefs);
-        zw.start_file("settings.preferences_pb", opts)?;
-        zw.write_all(&prefs.encode())?;
-        add_file(&mut zw, opts, "song.db", &profile.song_db())?;
-        for dir in ["shared_prefs", "covers"] {
-            let d = profile.root().join(dir);
-            if !d.is_dir() {
-                continue;
-            }
-            let mut files: Vec<_> = std::fs::read_dir(&d)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .collect();
-            files.sort();
-            for p in files {
-                if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
-                    if n.starts_with('.') {
-                        continue;
-                    }
-                    if dir == "shared_prefs"
-                        && let Some(name) = n.strip_suffix(".xml")
-                    {
-                        let mut sp = SharedPrefs::parse(&std::fs::read_to_string(&p)?)?;
-                        vault.restore_into_shared(name, &mut sp);
-                        zw.start_file(format!("{dir}/{n}"), opts)?;
-                        zw.write_all(sp.to_xml().as_bytes())?;
-                        continue;
-                    }
-                    add_file(&mut zw, opts, &format!("{dir}/{n}"), &p)?;
-                }
-            }
-        }
-        zw.finish()?.flush()?;
-    }
-    std::fs::rename(&tmp, out)?;
+    let dir = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage = Scratch::new(dir)?;
+    let tmp = stage.0.join("export.partial");
+    write_archive(profile, File::create(&tmp)?)?.sync_all()?;
+    std::fs::rename(tmp, out)?;
     Ok(())
 }
 
-fn add_file(
-    zw: &mut zip::ZipWriter<File>,
+fn write_archive<W: Write + Seek>(profile: &Profile, writer: W) -> Result<W> {
+    // SQLite's online backup includes committed WAL pages even while a reader
+    // is open. Compress the stable copy instead of the changing live file.
+    let work = Scratch::new(profile.root())?;
+    let copy = work.0.join("song.db");
+    {
+        let src = rusqlite::Connection::open_with_flags(
+            profile.song_db(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        src.backup(rusqlite::MAIN_DB, &copy, rusqlite::backup::NO_PROGRESS)?;
+    }
+    check_db(&copy)?;
+    let vault = Vault::load(profile)?;
+    let mut zw = zip::ZipWriter::new(writer);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    // Settings and SharedPreferences get their secrets back, so the phone restores sessions and the friends key.
+    let mut prefs = match std::fs::read(profile.prefs_pb()) {
+        Ok(b) => Prefs::decode(&b)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Prefs::default(),
+        Err(e) => return Err(e.into()),
+    };
+    vault.restore_into_prefs(&mut prefs);
+    zw.start_file("settings.preferences_pb", opts)?;
+    zw.write_all(&prefs.encode())?;
+    add_file(&mut zw, opts, "song.db", &copy)?;
+    for dir in ["shared_prefs", "covers"] {
+        let d = profile.root().join(dir);
+        if !d.is_dir() {
+            continue;
+        }
+        let mut files: Vec<_> = std::fs::read_dir(&d)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<_>>()?;
+        files.sort();
+        for p in files {
+            if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                if n.starts_with('.') {
+                    continue;
+                }
+                if dir == "shared_prefs" {
+                    let Some(name) = n.strip_suffix(".xml") else {
+                        continue;
+                    };
+                    if skip_shared_prefs(name) {
+                        continue;
+                    }
+                    let mut sp = SharedPrefs::parse(&std::fs::read_to_string(&p)?)?;
+                    vault.restore_into_shared(name, &mut sp);
+                    zw.start_file(format!("{dir}/{n}"), opts)?;
+                    zw.write_all(sp.to_xml().as_bytes())?;
+                    continue;
+                }
+                add_file(&mut zw, opts, &format!("{dir}/{n}"), &p)?;
+            }
+        }
+    }
+    Ok(zw.finish()?)
+}
+
+fn add_file<W: Write + Seek>(
+    zw: &mut zip::ZipWriter<W>,
     opts: zip::write::SimpleFileOptions,
     name: &str,
     path: &Path,

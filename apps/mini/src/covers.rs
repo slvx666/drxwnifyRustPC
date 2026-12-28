@@ -7,20 +7,80 @@
 
 use drx_app::App;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 /// Bytes of pixels kept here. Rows hold their pictures while they are on screen, so this is about what comes back
 /// when scrolling or returning to a page.
-const LIMIT: usize = 32 << 20;
+const LIMIT: usize = 10 << 20;
 
-type Key = (String, u32, u32);
+// Bound metadata too, even for tiny covers.
+const MAX_ENTRIES: usize = 4096;
+type Variant = (u32, u32);
+
+struct Entry {
+    variant: Variant,
+    image: slint::Image,
+    bytes: usize,
+    stamp: u64,
+}
 
 #[derive(Default)]
 struct Cache {
-    map: HashMap<Key, (slint::Image, usize)>,
-    /// Least recently used first.
-    order: VecDeque<Key>,
+    // Usually one variant per URL. Borrow the URL on every hit and readiness probe.
+    map: HashMap<Rc<str>, Vec<Entry>>,
+    order: BTreeMap<u64, (Rc<str>, Variant)>,
+    clock: u64,
     bytes: usize,
+}
+
+impl Cache {
+    fn hit(&mut self, url: &str, variant: Variant) -> Option<slint::Image> {
+        let entry = self
+            .map
+            .get_mut(url)?
+            .iter_mut()
+            .find(|e| e.variant == variant)?;
+        if entry.stamp != self.clock {
+            let key = self.order.remove(&entry.stamp).expect("indexed cover");
+            self.clock += 1;
+            entry.stamp = self.clock;
+            self.order.insert(self.clock, key);
+        }
+        Some(entry.image.clone())
+    }
+
+    fn insert(&mut self, url: &str, variant: Variant, image: slint::Image, bytes: usize) {
+        if bytes > LIMIT || self.hit(url, variant).is_some() {
+            return;
+        }
+        let url = self
+            .map
+            .get_key_value(url)
+            .map(|(key, _)| key.clone())
+            .unwrap_or_else(|| Rc::from(url));
+        self.clock += 1;
+        self.map.entry(url.clone()).or_default().push(Entry {
+            variant,
+            image,
+            bytes,
+            stamp: self.clock,
+        });
+        self.order.insert(self.clock, (url, variant));
+        self.bytes += bytes;
+        while self.bytes > LIMIT || self.order.len() > MAX_ENTRIES {
+            let (_, (url, variant)) = self.order.pop_first().expect("nonempty cache");
+            let entries = self.map.get_mut(&url).expect("indexed URL");
+            let index = entries
+                .iter()
+                .position(|e| e.variant == variant)
+                .expect("indexed variant");
+            self.bytes -= entries.swap_remove(index).bytes;
+            if entries.is_empty() {
+                self.map.remove(&url);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -35,20 +95,13 @@ pub fn get(
     radius: f32,
     round: impl FnOnce(&mut [slint::Rgba8Pixel], usize, f32),
 ) -> Option<slint::Image> {
-    let radius = if radius >= 0.5 { radius } else { 0.0 };
-    let key: Key = (url.to_string(), size, radius.to_bits());
-    let hit = CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        let img = c.map.get(&key)?.0.clone();
-        // Move to the back only when it is not there already (cheap for the rows on screen).
-        if c.order.back() != Some(&key)
-            && let Some(pos) = c.order.iter().rposition(|k| *k == key)
-        {
-            let k = c.order.remove(pos).expect("position is valid");
-            c.order.push_back(k);
-        }
-        Some(img)
-    });
+    let radius = if radius >= 0.5 {
+        radius.min(size as f32 / 2.0)
+    } else {
+        0.0
+    };
+    let variant = (size, radius.to_bits());
+    let hit = CACHE.with(|c| c.borrow_mut().hit(url, variant));
     if hit.is_some() {
         return hit;
     }
@@ -68,21 +121,7 @@ pub fn get(
     let bytes = p.rgba.len();
     drop(p);
     let img = slint::Image::from_rgba8(buf);
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        c.bytes += bytes;
-        if let Some((_, old)) = c.map.insert(key.clone(), (img.clone(), bytes)) {
-            c.bytes -= old;
-        } else {
-            c.order.push_back(key);
-        }
-        while c.bytes > LIMIT {
-            let Some(k) = c.order.pop_front() else { break };
-            if let Some((_, b)) = c.map.remove(&k) {
-                c.bytes -= b;
-            }
-        }
-    });
+    CACHE.with(|c| c.borrow_mut().insert(url, variant, img.clone(), bytes));
     Some(img)
 }
 
@@ -91,8 +130,8 @@ pub fn ready(app: &App, url: &str, size: u32) -> bool {
     CACHE.with(|c| {
         c.borrow()
             .map
-            .keys()
-            .any(|(u, s, _)| *s == size && u == url)
+            .get(url)
+            .is_some_and(|entries| entries.iter().any(|e| e.variant.0 == size))
     }) || app.image(url, size).is_some()
 }
 
@@ -100,6 +139,25 @@ pub fn ready(app: &App, url: &str, size: u32) -> bool {
 pub fn stats() -> (usize, usize) {
     CACHE.with(|c| {
         let c = c.borrow();
-        (c.map.len(), c.bytes)
+        (c.order.len(), c.bytes)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eviction_preserves_recent_radius_and_accounts_for_variants() {
+        let mut cache = Cache::default();
+        for radius in [0, 1] {
+            cache.insert("a", (32, radius), Default::default(), LIMIT / 2);
+        }
+        assert!(cache.hit("a", (32, 0)).is_some());
+        cache.insert("b", (32, 0), Default::default(), LIMIT / 2);
+        assert!(cache.hit("a", (32, 1)).is_none());
+        assert!(cache.hit("a", (32, 0)).is_some());
+        assert_eq!(cache.bytes, LIMIT);
+        assert_eq!(cache.order.len(), 2);
+    }
 }

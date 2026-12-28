@@ -16,6 +16,7 @@ use crate::songs::{catalog_id_fast, catalog_id_of, ensure_song, now_ms, song_id_
 use crate::{App, AppError, AppResult};
 use drx_catalog::model::{Source, Track};
 use drx_core::shared_prefs::{SharedPrefs, SpValue};
+use drx_core::vk_exclusions as vk_keys;
 use rusqlite::params;
 use std::collections::HashSet;
 
@@ -299,7 +300,17 @@ impl App {
         if let Some(cid) = catalog {
             rows.push(format!("mfb:{cid}"));
             rows.push(format!("spotify:{cid}"));
-            if let Ok(mut st) =
+            if let Some(base) = vk_keys::base(cid) {
+                // Both the raw and mapped YouTube rows can predate an access-key
+                // rotation. The numeric prefix plus '_' avoids matching 12 to 123.
+                let vk = format!("src:VK:{base}");
+                if let Ok(mut st) = c.prepare_cached(
+                    "SELECT id FROM song WHERE id=?1 OR id GLOB ?2 OR id=?3 OR id GLOB ?4
+                     UNION ALL SELECT youtubeId FROM spotify_match WHERE spotifyId=?1 OR spotifyId GLOB ?2")
+                    && let Ok(it)=st.query_map(params![vk,format!("{vk}_*"),format!("mfb:{vk}"),format!("mfb:{vk}_*")],|r|r.get::<_,String>(0)) {
+                    rows.extend(it.flatten());
+                }
+            } else if let Ok(mut st) =
                 c.prepare("SELECT youtubeId FROM spotify_match WHERE spotifyId = ?1")
             {
                 if let Ok(it) = st.query_map([cid], |r| r.get::<_, String>(0)) {
@@ -319,7 +330,9 @@ impl App {
             .call(move |c| {
                 let cid = catalog_id_of(c, &song);
                 let rows = Self::same_track_rows(c, &song, cid.as_deref());
-                let mut st = c.prepare("SELECT liked FROM song WHERE id = ?1")?;
+                let mut st = c.prepare_cached(if crate::lists::has_hidden_likes(c) {
+                    "SELECT liked FROM song WHERE id = ?1 AND id NOT IN (SELECT id FROM temp.mini_hidden_likes)"
+                } else { "SELECT liked FROM song WHERE id = ?1" })?;
                 Ok(rows
                     .iter()
                     .any(|r| st.query_row([r], |x| x.get::<_, bool>(0)).unwrap_or(false)))
@@ -333,7 +346,9 @@ impl App {
         let n = track_ids.len();
         self.store()
             .call(move |c| {
-                let mut st = c.prepare("SELECT liked FROM song WHERE id = ?1")?;
+                let mut st = c.prepare_cached(if crate::lists::has_hidden_likes(c) {
+                    "SELECT liked FROM song WHERE id = ?1 AND id NOT IN (SELECT id FROM temp.mini_hidden_likes)"
+                } else { "SELECT liked FROM song WHERE id = ?1" })?;
                 Ok(track_ids
                     .iter()
                     .map(|t| {
@@ -352,6 +367,22 @@ impl App {
     /// Likes or unlikes a track everywhere it belongs (see the module notes). The app's heart changes at once; the
     /// accounts follow. Errors of the accounts are returned after the app is updated (the heart stays as set).
     pub async fn set_track_liked(&self, t: &Track, liked: bool) -> AppResult<()> {
+        let mini = self.edition().edition == crate::Edition::Mini;
+        let selected = self.main_account();
+        if mini && let Some(account) = selected {
+            // Mini never uses the cross-catalog matcher for hearts. Only commit the
+            // local heart after the selected service accepted the exact recording.
+            let id = catalog_id_fast(&song_id_of(&t.id))
+                .ok_or_else(|| err("Нет идентификатора трека в основном сервисе"))?;
+            if Source::of_id(&id) != account || (id.starts_with("src:") && !id.starts_with("src:VK:")) {
+                return Err(err("Трек другого сервиса. Выберите его основной аккаунт"));
+            }
+            if account == Source::Vk && (self.vk_saved_only() || !self.vk_likes_to_account()) {
+                return Err(err("Включите синхронизацию с ВК в настройках аккаунта"));
+            }
+            self.write_track(account, &id, liked).await?;
+            if self.main_account() != selected { return Err(err("Основной аккаунт изменился")); }
+        }
         let t2 = t.clone();
         let (song, catalog) = self
             .store()
@@ -380,9 +411,13 @@ impl App {
             return Ok(());
         };
         let origin = Source::of_id(&like_id);
-        if origin == Source::Vk && !like_id.starts_with("src:VK:") {
+        if like_id.starts_with("src:VK:") {
+            self.note_vk_heart(&like_id, &t.title, liked)?;
+        }
+        if like_id.starts_with("src:") && !like_id.starts_with("src:VK:") {
             return Ok(()); // a track from another source (SoundCloud, Soulseek…): in the app only
         }
+        if mini { return Ok(()); }
         let main = self.main_account();
         let mut targets: Vec<Source> = match self.like_mode() {
             LikeMode::MainOnly => main.into_iter().collect(),
@@ -396,7 +431,13 @@ impl App {
                 .collect(),
         };
         targets.dedup();
-        targets.retain(|s| *s != Source::Vk || self.vk_likes_to_account());
+        // Removing a VK like is never permission to find and remove a different
+        // recording in a second account. A snapshot of VK stays local.
+        if origin == Source::Vk && !liked {
+            targets.retain(|s| *s == Source::Vk);
+        }
+        targets
+            .retain(|s| *s != Source::Vk || (self.vk_likes_to_account() && !self.vk_saved_only()));
         let wanted = Wanted {
             title: t.title.clone(),
             artists: t.artists.iter().map(|a| a.name.clone()).collect(),
@@ -609,31 +650,62 @@ impl App {
         let vk = self.vk().ok_or_else(|| err("no VK"))?;
         let full = id.strip_prefix("src:VK:").unwrap_or(id).to_string();
         let me = vk.my_id().await.map_err(err)?;
-        let owner: Option<i64> = full.split('_').next().and_then(|o| o.parse().ok());
-        let copy = self.shared(VK_SAVED).get_str(&full).map(str::to_string);
+        let base = vk_keys::base_of_raw(&full).ok_or_else(|| err("Некорректный трек ВК"))?;
+        let mine = base.starts_with(&format!("{me}_"));
+        let known = self.shared(VK_SAVED);
+        let copies = vk_keys::owned_copies(&known, me, &base);
+        let same_account = || {
+            me > 0
+                && self
+                    .vk()
+                    .is_some_and(|active| std::sync::Arc::ptr_eq(&vk, &active))
+        };
+        if !same_account() {
+            return Err(err("Аккаунт ВК изменён"));
+        }
         if saved {
-            if copy.is_some() || owner == Some(me) {
+            if mine || !copies.is_empty() {
                 return Ok(());
             }
             let (o, c) = vk.add_track(&full).await.map_err(err)?;
-            if c != 0 {
-                self.edit_shared(VK_SAVED, |p| {
-                    p.values
-                        .insert(full.clone(), SpValue::String(format!("{o}_{c}")));
-                });
-            }
-        } else if let Some(copy) = copy {
-            let (o, c) = copy.rsplit_once('_').unwrap_or(("", ""));
-            if let (Ok(o), Ok(c)) = (o.parse(), c.parse()) {
-                vk.delete_track(o, c).await.map_err(err)?;
+            if o != me || c <= 0 || !same_account() {
+                return Err(err("ВК не подтвердил сохранение трека"));
             }
             self.edit_shared(VK_SAVED, |p| {
-                p.values.remove(&full);
+                // Keep the mapping of another account if it saved this original too.
+                let key = if p.values.contains_key(&base) {
+                    format!("{base}_u{me}_{c}")
+                } else {
+                    base
+                };
+                p.values.insert(key, SpValue::String(format!("{me}_{c}")));
             });
-        } else if owner == Some(me)
-            && let Some(audio) = full.split('_').nth(1).and_then(|a| a.parse().ok())
-        {
+        } else {
+            // Only remove this exact copy. Never issue several remote deletes
+            // because multiple old aliases happened to be present in a backup.
+            let target = if mine {
+                base
+            } else if copies.len() == 1 {
+                copies[0].clone()
+            } else if copies.is_empty() {
+                return Ok(());
+            } else {
+                return Err(err(
+                    "В ВК несколько копий. Трек исключён только на этом устройстве",
+                ));
+            };
+            let audio = target
+                .strip_prefix(&format!("{me}_"))
+                .and_then(|id| id.parse::<i64>().ok())
+                .filter(|id| *id > 0)
+                .ok_or_else(|| err("Неизвестный владелец копии ВК"))?;
             vk.delete_track(me, audio).await.map_err(err)?;
+            if !same_account() {
+                return Err(err("Аккаунт ВК изменён"));
+            }
+            self.edit_shared(VK_SAVED, |p| {
+                p.values.retain(|_,v| !matches!(v,SpValue::String(s) if vk_keys::base_of_raw(s).as_deref()==Some(target.as_str())));
+            });
         }
         Ok(())
     }

@@ -7,11 +7,11 @@
 //!
 //! Always on, nearly free: a page that held the UI thread for more than [`SLOW`] writes one line with its steps to
 //! `perf.log` in the profile (kept under 64 KB) — the owner's own runs show where a stall came from.
-//! The heap is counted (an atomic add per allocation) for the memory lines of the developer log.
+//! Heap accounting runs only for developer timings, never throughout normal playback.
 
 use std::io::Write;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 struct Pending {
@@ -27,6 +27,17 @@ const SLOW: Duration = Duration::from_millis(150);
 
 /// Counts heap bytes in use (the system allocator underneath).
 struct Counting;
+// Count allocations made by the runtime before main too. Switch accounting
+// off only once, before spawning any workers. Never enable it halfway through
+// the process: freeing a block allocated earlier would underflow the counter.
+static COUNT_HEAP: AtomicBool = AtomicBool::new(true);
+
+pub fn configure_allocator() {
+    if std::env::var_os("DRX_PERF").is_none() {
+        COUNT_HEAP.store(false, Ordering::Relaxed);
+    }
+}
+
 static HEAP: AtomicU64 = AtomicU64::new(0);
 static HEAP_PEAK: AtomicU64 = AtomicU64::new(0);
 
@@ -34,7 +45,7 @@ static HEAP_PEAK: AtomicU64 = AtomicU64::new(0);
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
         let p = unsafe { std::alloc::System.alloc(l) };
-        if !p.is_null() {
+        if COUNT_HEAP.load(Ordering::Relaxed) && !p.is_null() {
             let now = HEAP.fetch_add(l.size() as u64, Ordering::Relaxed) + l.size() as u64;
             HEAP_PEAK.fetch_max(now, Ordering::Relaxed);
         }
@@ -42,11 +53,13 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
         unsafe { std::alloc::System.dealloc(p, l) };
-        HEAP.fetch_sub(l.size() as u64, Ordering::Relaxed);
+        if COUNT_HEAP.load(Ordering::Relaxed) {
+            HEAP.fetch_sub(l.size() as u64, Ordering::Relaxed);
+        }
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
         let p = unsafe { std::alloc::System.alloc_zeroed(l) };
-        if !p.is_null() {
+        if COUNT_HEAP.load(Ordering::Relaxed) && !p.is_null() {
             let now = HEAP.fetch_add(l.size() as u64, Ordering::Relaxed) + l.size() as u64;
             HEAP_PEAK.fetch_max(now, Ordering::Relaxed);
         }
@@ -54,7 +67,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new: usize) -> *mut u8 {
         let q = unsafe { std::alloc::System.realloc(p, l, new) };
-        if !q.is_null() {
+        if COUNT_HEAP.load(Ordering::Relaxed) && !q.is_null() {
             if new >= l.size() {
                 let now = HEAP.fetch_add((new - l.size()) as u64, Ordering::Relaxed)
                     + (new - l.size()) as u64;
@@ -261,7 +274,7 @@ pub fn start_tour(ui: &crate::MainWindow, app: &drx_app::App) {
         .unwrap_or(1500u64);
     let (ui_w, app) = (ui.as_weak(), app.clone());
     let n = std::cell::Cell::new(0u32);
-    let t = Box::leak(Box::new(slint::Timer::default()));
+    let t: &'static slint::Timer = Box::leak(Box::new(slint::Timer::default()));
     use slint::ComponentHandle;
     t.start(
         slint::TimerMode::Repeated,
@@ -289,11 +302,9 @@ pub fn start_tour(ui: &crate::MainWindow, app: &drx_app::App) {
                 Page::list(ListSpec::Downloads, "Загрузки", "", None),
             ];
             let i = n.get();
-            if i >= rounds * pages.len() as u32 {
-                if i == rounds * pages.len() as u32 {
-                    log("--- tour done");
-                    n.set(i + 1);
-                }
+            if i >= rounds.saturating_mul(pages.len() as u32) {
+                t.stop();
+                log("--- tour done");
                 return;
             }
             n.set(i + 1);

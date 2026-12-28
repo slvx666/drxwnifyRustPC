@@ -50,16 +50,29 @@ impl SharedPrefs {
 
     pub fn parse(xml: &str) -> Result<Self> {
         let mut out = SharedPrefs::default();
-        let mut p = Parser { s: xml, i: 0 };
+        let mut p = Parser {
+            s: xml.trim_start_matches('\u{feff}'),
+            i: 0,
+        };
         p.skip_prolog();
-        p.expect_open("map")?;
+        let (root, _, empty) = p.open_tag()?;
+        if root != "map" {
+            return Err(malformed("shared_prefs", "expected <map>"));
+        }
+        if empty {
+            p.ws();
+            if !p.done() {
+                return Err(malformed("shared_prefs", "trailing XML data"));
+            }
+            return Ok(out);
+        }
         loop {
             p.ws();
             if p.eat("</map>") {
                 break;
             }
-            if p.eat("<map/>") || p.done() {
-                break;
+            if p.done() {
+                return Err(malformed("shared_prefs", "missing </map>"));
             }
             let (tag, attrs, self_closing) = p.open_tag()?;
             let name = attr(&attrs, "name")
@@ -105,7 +118,7 @@ impl SharedPrefs {
                         p.text_until(&format!("</{tag}>"))?;
                     }
                     match tag.as_str() {
-                        "boolean" => SpValue::Bool(v == "true"),
+                        "boolean" => SpValue::Bool(v.parse().map_err(|_| bad())?),
                         "int" => SpValue::Int(v.parse().map_err(|_| bad())?),
                         "long" => SpValue::Long(v.parse().map_err(|_| bad())?),
                         _ => SpValue::Float(v.parse().map_err(|_| bad())?),
@@ -114,6 +127,10 @@ impl SharedPrefs {
                 other => return Err(malformed("shared_prefs", format!("unknown tag <{other}>"))),
             };
             out.values.insert(name, value);
+        }
+        p.ws();
+        if !p.done() {
+            return Err(malformed("shared_prefs", "trailing XML data"));
         }
         Ok(out)
     }
@@ -242,20 +259,6 @@ impl<'a> Parser<'a> {
             self.i += e + 2;
         }
         self.ws();
-    }
-    fn expect_open(&mut self, name: &str) -> Result<()> {
-        self.ws();
-        if self.eat(&format!("<{name}/>")) || self.eat(&format!("<{name} />")) {
-            // An empty map: put the cursor at a closing tag the caller will accept.
-            self.s = "</map>";
-            self.i = 0;
-            return Ok(());
-        }
-        if self.eat(&format!("<{name}>")) {
-            Ok(())
-        } else {
-            Err(malformed("shared_prefs", format!("expected <{name}>")))
-        }
     }
     /// Parses `<tag a="b" ...>` or `<tag ... />`.
     fn open_tag(&mut self) -> Result<OpenTag> {

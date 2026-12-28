@@ -11,6 +11,9 @@ use std::rc::Rc;
 pub const CARD_COVER: u32 = 144;
 
 thread_local! {
+    static RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 4)) };
+    static GRID_RANGE: std::cell::Cell<(usize,usize)> = const { std::cell::Cell::new((0, 0)) };
+    static PICKS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     static FEED: RefCell<Option<HomeFeed>> = const { RefCell::new(None) };
     /// «Друзья слушают» (Android: friends listening now on the home page): (their track, their name). When there
     /// are any, it is the first row.
@@ -130,13 +133,108 @@ thread_local! {
     static MODEL: RefCell<Option<Rows>> = const { RefCell::new(None) };
 }
 
-fn cards_of(app: &App, row: &drx_app::HomeRow) -> Vec<HomeCard> {
+fn recommendations(feed: &HomeFeed) -> Vec<(usize, usize)> {
+    let mut ids = std::collections::HashSet::new();
+    let mut artists = std::collections::HashSet::new();
+    let mut picks = Vec::with_capacity(47);
+    // Interleave personalized shelves, then fill a sparse library with familiar tracks.
+    for diverse in [true, false] {
+        for col in 0..feed.rows.iter().map(|r| r.tracks.len()).max().unwrap_or(0) {
+            for (row, shelf) in feed.rows.iter().enumerate() {
+                let Some(t) = shelf.tracks.get(col) else { continue };
+                if t.id.is_empty() || ids.contains(t.id.as_str()) { continue; }
+                if diverse && let Some(a) = t.artists.first() && !artists.insert(a.name.as_str()) { continue; }
+                ids.insert(t.id.as_str());
+                picks.push((row, col));
+                if picks.len() == 47 { return picks; }
+            }
+        }
+    }
+    picks
+}
+
+fn refresh_grid(ui: &MainWindow, app: &App, reset: bool) {
+    let grid = ui.global::<crate::HomeGrid>();
+    let (start,end)=GRID_RANGE.get();
+    let model = if reset { ModelRc::new(VecModel::from(vec![HomeCard::default(); PICKS.with(|p| p.borrow().len())])) } else { grid.get_picks() };
+    FEED.with(|f| {
+        let f = f.borrow();
+        let Some(feed) = f.as_ref() else { return };
+        PICKS.with(|p| {
+            for (i, &(r, c)) in p.borrow().iter().enumerate() {
+                let visible = (start..end).contains(&i);
+                if !reset && !visible { continue; }
+                if !reset && model.row_data(i).is_none_or(|v| v.has_cover) { continue; }
+                let t = &feed.rows[r].tracks[c];
+                if reset { app.remember_tracks(std::slice::from_ref(t)); }
+                let cover = t.album.as_ref().filter(|_|visible).and_then(|a| card_cover(app, &a.images));
+                if reset || cover.is_some() {
+                    model.set_row_data(i, HomeCard { id:t.id.clone().into(), title:t.title.clone().into(),
+                        subtitle:t.artist_names().into(), has_cover:cover.is_some(), cover:cover.unwrap_or_default(), album:false });
+                }
+            }
+        });
+    });
+    if reset { grid.set_picks(model); }
+}
+
+pub fn wire(ui: &MainWindow, app: &App) {
+    let (a, w) = (app.clone(), ui.as_weak());
+    let (worker, win) = (app.clone(), ui.as_weak());
+    ui.global::<crate::HomeGrid>().on_cover_range(move |start,end| {
+        GRID_RANGE.set((start.max(0) as usize,end.max(0) as usize));
+        if let Some(ui)=win.upgrade(){refresh_grid(&ui,&worker,false);}
+    });
+    ui.global::<crate::HomeGrid>().on_visible_rows(move |start, count| {
+        let range = (start.max(0) as usize, count.max(1) as usize);
+        if RANGE.replace(range) != range && let Some(ui) = w.upgrade() {
+            refresh(&ui, &a);
+        }
+    });
+    let a = app.clone();
+    let window = ui.as_weak();
+    ui.global::<crate::HomeGrid>().on_play(move |index| {
+        let covers: Vec<_> = FEED.with(|f| {
+            let feed = f.borrow();
+            PICKS.with(|p| p.borrow().iter().filter_map(|&(r,c)| {
+                feed.as_ref()?.rows.get(r)?.tracks.get(c).cloned()
+            }).collect())
+        });
+        let chosen = if index < 0 { None } else {
+            let Some(t) = covers.get(index as usize) else {return};
+            Some(t.clone())
+        };
+        let ready = a.start_for_you(covers, chosen);
+        if index < 0 {
+            let w = window.clone();
+            if let Some(ui) = w.upgrade() {
+                ui.global::<crate::HomeGrid>().set_searching(true);
+            }
+            a.runtime().spawn(async move {
+                let result = ready.await;
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    ui.global::<crate::HomeGrid>().set_searching(false);
+                    if matches!(result, Ok(false)) {
+                        ui.set_toast("Не удалось подобрать треки. Попробуйте ещё раз".into());
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn visible(index: usize) -> bool {
+    let (start, count) = RANGE.get();
+    index >= start && index < start + count
+}
+
+fn cards_of(app: &App, row: &drx_app::HomeRow, load: bool) -> Vec<HomeCard> {
     match row.kind {
         HomeRowKind::Tracks => row
             .tracks
             .iter()
             .map(|t| {
-                let cover = t.album.as_ref().and_then(|a| card_cover(app, &a.images));
+                let cover = t.album.as_ref().filter(|_| load).and_then(|a| card_cover(app, &a.images));
                 HomeCard {
                     id: t.id.clone().into(),
                     title: t.title.clone().into(),
@@ -151,7 +249,7 @@ fn cards_of(app: &App, row: &drx_app::HomeRow) -> Vec<HomeCard> {
             .albums
             .iter()
             .map(|a| {
-                let cover = card_cover(app, &a.images);
+                let cover = if load { card_cover(app, &a.images) } else { None };
                 let year = a.date.as_deref().and_then(|d| d.get(..4));
                 HomeCard {
                     id: a.id.clone().into(),
@@ -178,7 +276,7 @@ fn rebuild(ui: &MainWindow, app: &App) {
             .map(|feed| {
                 feed.rows
                     .iter()
-                    .map(|r| Rc::new(VecModel::from(cards_of(app, r))))
+                    .enumerate().map(|(i, r)| Rc::new(VecModel::from(cards_of(app, r, visible(i + offset())))))
                     .collect()
             })
             .unwrap_or_default()
@@ -222,7 +320,9 @@ fn rebuild(ui: &MainWindow, app: &App) {
 }
 
 /// Covers arrived: fills in the cards still waiting for theirs.
-pub fn refresh(_ui: &MainWindow, app: &App) {
+pub fn refresh(ui: &MainWindow, app: &App) {
+    if !ui.get_view_home() { return; }
+    refresh_grid(ui, app, false);
     MODEL.with(|m| {
         let m = m.borrow();
         let Some((_, rows)) = m.as_ref() else { return };
@@ -239,11 +339,19 @@ pub fn refresh(_ui: &MainWindow, app: &App) {
         FEED.with(|f| {
             let f = f.borrow();
             let Some(feed) = f.as_ref() else { return };
-            for (row, cards) in feed.rows.iter().zip(rows.iter().skip(skip)) {
-                let fresh = cards_of(app, row);
-                for (i, card) in fresh.into_iter().enumerate() {
-                    if card.has_cover && cards.row_data(i).is_some_and(|c| !c.has_cover) {
-                        cards.set_row_data(i, card);
+            for (i, (row, cards)) in feed.rows.iter().zip(rows.iter().skip(skip)).enumerate() {
+                if !visible(i + skip) { continue; }
+                for index in 0..cards.row_count() {
+                    let Some(mut card) = cards.row_data(index) else { continue };
+                    if card.has_cover { continue; }
+                    let images = match row.kind {
+                        HomeRowKind::Tracks => row.tracks.get(index).and_then(|t| t.album.as_ref()).map(|a| &a.images),
+                        HomeRowKind::Albums => row.albums.get(index).map(|a| &a.images),
+                    };
+                    if let Some(cover) = images.and_then(|images| card_cover(app, images)) {
+                        card.cover = cover;
+                        card.has_cover = true;
+                        cards.set_row_data(index, card);
                     }
                 }
             }
@@ -252,16 +360,32 @@ pub fn refresh(_ui: &MainWindow, app: &App) {
 }
 
 fn set_feed(ui: &MainWindow, app: &App, feed: HomeFeed) {
+    PICKS.with(|p| *p.borrow_mut() = recommendations(&feed));
     FEED.with(|f| *f.borrow_mut() = Some(feed));
-    rebuild(ui, app);
+    if ui.get_view_home() {
+        refresh_grid(ui, app, true);
+        rebuild(ui, app);
+    }
+}
+
+pub fn release(ui: &MainWindow) {
+    MODEL.with_borrow_mut(|m| *m = None);
+    ui.set_home_sections(ModelRc::default());
+    ui.global::<crate::HomeGrid>().set_picks(ModelRc::default());
 }
 
 /// Shows the saved feed and rebuilds it in the background when it is old (or always with `force`).
 pub fn show(ui: &MainWindow, app: &App, force: bool) {
     let have = FEED.with(|f| f.borrow().is_some());
-    if !have && let Some(saved) = app.home_cached() {
-        set_feed(ui, app, saved);
+    if have {
+        if MODEL.with_borrow(Option::is_none) {
+            refresh_grid(ui, app, true);
+            rebuild(ui, app);
+        } else {
+            refresh(ui, app);
+        }
     }
+
     let empty = FEED.with(|f| f.borrow().as_ref().is_none_or(|x| x.rows.is_empty()));
     ui.set_view_subtitle(
         if empty {
@@ -273,7 +397,28 @@ pub fn show(ui: &MainWindow, app: &App, force: bool) {
     );
     let (app2, ui_w) = (app.clone(), ui.as_weak());
     app.runtime().spawn(async move {
-        let res = app2.home(force).await;
+        let picks = app2.quick_picks().await;
+        if !have {
+            let mut initial = app2.home_cached().unwrap_or_default();
+            if let Some(row) = &picks { initial.rows.insert(0, row.clone()); }
+            if !initial.rows.is_empty() {
+                let a = app2.clone();
+                let _ = ui_w.upgrade_in_event_loop(move |ui| {
+                    if FEED.with(|f| f.borrow().is_none()) { set_feed(&ui, &a, initial); }
+                });
+            }
+        }
+        let res = app2.home(force).await.map(|mut feed| {
+            feed.rows.sort_by_key(|r| match r.title.as_str() {
+                "Новое у любимых" => 0,
+                t if t.starts_with("Похоже на ") => 1,
+                t if t.starts_with("Похожее в ") => 2,
+                "Недавно слушали" => 3,
+                _ => 4,
+            });
+            if let Some(row) = picks { feed.rows.insert(0, row); }
+            feed
+        });
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = ui_w.upgrade() else { return };
             match res {
@@ -300,26 +445,22 @@ pub fn show(ui: &MainWindow, app: &App, force: bool) {
 /// «Случайное» (Android HomeViewModel.getRandomItem): a random track of the home rows plays, the rest of its row
 /// after it. False when the feed is empty.
 pub fn play_random(app: &App) -> bool {
-    let rows: Vec<Vec<drx_catalog::model::Track>> = FEED.with(|f| {
-        f.borrow()
-            .as_ref()
-            .map(|feed| feed.rows.iter().map(|r| r.tracks.clone()).collect())
-            .unwrap_or_default()
-    });
-    let all: Vec<(usize, usize)> = rows
-        .iter()
-        .enumerate()
-        .flat_map(|(s, r)| (0..r.len()).map(move |c| (s, c)))
-        .collect();
-    if all.is_empty() {
-        return false;
-    }
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(7);
-    let (s, c) = all[seed as usize % all.len()];
-    app.play_tracks(rows[s].clone(), c);
+    let pick = FEED.with(|f| {
+        let feed = f.borrow();
+        let rows = &feed.as_ref()?.rows;
+        let mut index = (seed as usize).checked_rem(rows.iter().map(|r| r.tracks.len()).sum())?;
+        for row in rows {
+            if index < row.tracks.len() { return Some((row.tracks.clone(), index)); }
+            index -= row.tracks.len();
+        }
+        None
+    });
+    let Some((tracks, index)) = pick else { return false };
+    app.play_tracks(tracks, index);
     true
 }
 
@@ -333,7 +474,18 @@ pub fn play(app: &App, section: usize, card: usize) {
         }
         return;
     }
-    let section = section - offset();
+    let Some(section) = section.checked_sub(offset()) else { return };
+    let seed = FEED.with(|f| {
+        let feed = f.borrow();
+        let row = feed.as_ref()?.rows.get(section)?;
+        if row.title != "Быстрый выбор" { return None; }
+        row.tracks.get(card).cloned()
+    });
+    if let Some(seed) = seed {
+        let a = app.clone();
+        app.runtime().spawn(async move { let _ = a.play_radio(seed).await; });
+        return;
+    }
     let tracks = FEED.with(|f| {
         f.borrow()
             .as_ref()
@@ -344,5 +496,31 @@ pub fn play(app: &App, section: usize, card: usize) {
         && card < t.len()
     {
         app.play_tracks(t, card);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drx_catalog::model::{ArtistRef, Track};
+
+    #[test]
+    fn grid_interleaves_shelves_and_fills_from_one_artist_without_duplicates() {
+        let row = |ids: &[&str], artist: &str| drx_app::HomeRow {
+            kind: HomeRowKind::Tracks, artist_id: None, label: None, title: artist.into(),
+            albums: vec![], tracks: ids.iter().map(|id| Track {
+                id: id.to_string(), title: id.to_string(), album: None, duration_ms: 0,
+                isrc: None, explicit: false, plays: None,
+                artists: vec![ArtistRef { id: artist.into(), name: artist.into() }],
+            }).collect(),
+        };
+        let mut feed = HomeFeed::default();
+        assert!(recommendations(&feed).is_empty());
+        feed.rows.push(row(&["a", "a", "", "b"], "artist"));
+        assert_eq!(recommendations(&feed), vec![(0, 0), (0, 3)]);
+        feed.rows.push(row(&["c", "d", "e", "f", "g", "h", "i"], "other"));
+        let picks = recommendations(&feed);
+        assert_eq!(picks.len(), 9);
+        assert_eq!(picks[..2], [(0, 0), (1, 0)]);
     }
 }

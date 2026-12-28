@@ -11,15 +11,18 @@ pub fn wire(ui: &MainWindow, app: &App) {
         let Some(ui) = ui_w.upgrade() else { return };
         // On an own playlist's page, a row of its list can move and be taken out.
         let (row, len) = crate::nav::row_at(index.max(0) as usize);
-        let in_playlist = crate::playlists_ui::open_playlist().is_some()
+        let in_playlist = !ui.global::<crate::PageState>().get_playlist_locked()
+            && crate::playlists_ui::open_playlist().is_some()
             && index >= 0
             && row.as_deref() == Some(id.as_str());
         ui.set_menu_in_playlist(in_playlist);
         ui.set_menu_can_up(in_playlist && index > 0);
         ui.set_menu_can_down(in_playlist && (index as usize) + 1 < len);
         let t = app2.runtime().block_on(app2.known_track(&id));
+        ui.set_menu_track_info(t.as_ref().map(|t| format!("{} · {}", t.title, t.artist_names())).unwrap_or_default().into());
         ui.set_menu_liked(crate::likes_ui::shown_liked(&ui, &id));
         ui.set_menu_downloaded(app2.is_downloaded(&id));
+        ui.set_menu_downloading(app2.is_downloading(&id));
         ui.set_menu_has_artist(
             t.as_ref()
                 .and_then(|t| t.artists.first())
@@ -40,6 +43,7 @@ pub fn wire(ui: &MainWindow, app: &App) {
 
 fn act(ui: &MainWindow, app: &App, action: &str, id: String) {
     match action {
+        "versions" => crate::versions_ui::open(ui, app, id),
         "like" => crate::likes_ui::toggle(ui, app, id),
         "radio" => radio(ui, app, Some(id)),
         "add" => crate::playlists_ui::ask_add(ui, app, id),
@@ -62,7 +66,9 @@ fn act(ui: &MainWindow, app: &App, action: &str, id: String) {
             );
         }
         "send" => crate::friends_view::ask_send(ui, app, id.to_string()),
-        "download" | "undownload" => crate::downloads_ui::act(ui, app, action, &id),
+        "download" | "undownload" | "cancel-download" => {
+            crate::downloads_ui::act(ui, app, action, &id)
+        }
         "suggest" => {
             let Some(t) = app.runtime().block_on(app.known_track(&id)) else {
                 return;

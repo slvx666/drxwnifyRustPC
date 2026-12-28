@@ -55,17 +55,10 @@ impl App {
             let _ = std::fs::remove_file(self.queue_file());
             return;
         }
-        let (tracks, index) = self.queue();
-        if tracks.is_empty() {
-            return;
-        }
-        // Keep a window around the playing track when the queue is huge.
-        let start = index
-            .saturating_sub(MAX_KEPT / 4)
-            .min(tracks.len().saturating_sub(MAX_KEPT));
-        let kept: Vec<Track> = tracks.into_iter().skip(start).take(MAX_KEPT).collect();
+        let (kept, index, _) = self.inner.playback.queue_window(MAX_KEPT / 4, MAX_KEPT);
+        if kept.is_empty() { return; }
         let saved = Saved {
-            index: index - start,
+            index,
             position_s: self.clock().position_s,
             tracks: kept,
         };

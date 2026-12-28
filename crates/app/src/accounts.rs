@@ -58,6 +58,10 @@ fn err(e: impl std::fmt::Display) -> AppError {
 }
 
 impl App {
+    fn clients(&self) -> Arc<Clients> {
+        self.inner.clients.read().expect("clients").clone()
+    }
+
     pub(crate) fn prefs_now(&self) -> Arc<drx_core::prefs::Prefs> {
         self.prefs()
     }
@@ -67,8 +71,7 @@ impl App {
     }
 
     pub(crate) fn spotify(&self) -> Option<Arc<drx_catalog::spotify::Spotify>> {
-        self.inner
-            .clients
+        self.clients()
             .spotify
             .get_or_init(|| {
                 let v = self.vault_now()?;
@@ -84,8 +87,7 @@ impl App {
     }
 
     pub(crate) fn yandex(&self) -> Option<Arc<drx_catalog::yandex::Yandex>> {
-        self.inner
-            .clients
+        self.clients()
             .yandex
             .get_or_init(|| {
                 let token = self
@@ -106,8 +108,7 @@ impl App {
     }
 
     pub(crate) fn vk(&self) -> Option<Arc<drx_catalog::vk::Vk>> {
-        self.inner
-            .clients
+        self.clients()
             .vk
             .get_or_init(|| {
                 let token = self.vault_now()?.pref(keys::vk::ACCESS_TOKEN)?.to_string();
@@ -195,6 +196,15 @@ impl App {
     }
 
     /// «Liked» rows of the accounts in the library, main account first.
+    pub fn primary_likes(&self) -> ListSpec {
+        match self.main_account() {
+            Some(Source::Vk) => ListSpec::VkMyMusic,
+            Some(Source::Spotify) => ListSpec::SpotifyLiked,
+            Some(Source::Yandex) => ListSpec::YandexLiked,
+            None => ListSpec::LikedSongs,
+        }
+    }
+
     pub(crate) fn account_entries(&self) -> Vec<LibraryEntry> {
         let main = self.main_account();
         let mut accs = self.library_accounts();
@@ -214,7 +224,9 @@ impl App {
                     } else {
                         format!("{} · Любимые треки", source_label(s))
                     },
-                    subtitle: if Some(s) == main {
+                    subtitle: if s == Source::Vk && self.vk_saved_only() {
+                        "Только сохранённые".into()
+                    } else if Some(s) == main {
                         "Основной аккаунт".into()
                     } else {
                         source_label(s).into()
@@ -231,6 +243,7 @@ impl App {
 
     /// Fetches the accounts' playlists (and VK albums) for the library panel; sends [`AppEvent::LibraryChanged`].
     pub async fn refresh_remote_library(&self) -> AppResult<usize> {
+        let clients = self.clients();
         let mut out: Vec<LibraryEntry> = Vec::new();
         for s in self.library_accounts() {
             let label = source_label(s);
@@ -412,19 +425,13 @@ impl App {
             }
         }
         let n = out.len();
-        *self
-            .inner
-            .clients
-            .remote_entries
-            .lock()
-            .expect("remote entries") = out;
+        *clients.remote_entries.lock().expect("remote entries") = out;
         let _ = self.inner.events.send(AppEvent::LibraryChanged);
         Ok(n)
     }
 
     pub(crate) fn remote_entries(&self) -> Vec<LibraryEntry> {
-        self.inner
-            .clients
+        self.clients()
             .remote_entries
             .lock()
             .expect("remote entries")
@@ -463,6 +470,7 @@ impl App {
         let rows: Vec<Playable> = match &spec {
             ListSpec::Downloads => plain(self.downloads().into_iter().map(|e| e.track).collect()),
             ListSpec::YtList { id } => self.load_yt_list(handle, id).await?,
+            ListSpec::VkMyMusic if self.vk_saved_only() => self.saved_vk_tracks().await?,
             ListSpec::VkMyMusic | ListSpec::VkPlaylist { .. } => {
                 let vk = self.vk().ok_or_else(|| err("нет входа во ВКонтакте"))?;
                 let found = match &spec {
@@ -474,8 +482,14 @@ impl App {
                     _ => vk.my_tracks().await,
                 }
                 .map_err(err)?;
+                let exclude = if matches!(spec, ListSpec::VkMyMusic) && !self.show_removed_vk() {
+                    Some(self.vk_exclusions()?)
+                } else {
+                    None
+                };
                 found
                     .into_iter()
+                    .filter(|a| !exclude.as_ref().is_some_and(|x| x.contains(&a.track.id)))
                     .map(|a| Playable {
                         track: a.track,
                         url: a.url,

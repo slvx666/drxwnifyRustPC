@@ -233,6 +233,24 @@ impl App {
         });
     }
 
+    /// Android stores pins beside the friend list. Serialize this write with
+    /// incoming friend, request and privacy updates, and preserve unknown fields.
+    pub fn set_friend_pins(&self, pinned: &[String]) -> crate::AppResult<()> {
+        use drx_core::shared_prefs::{SharedPrefs, SpValue};
+        let json =
+            serde_json::to_string(pinned).map_err(|e| crate::AppError::Other(e.to_string()))?;
+        let path = self.inner.profile.shared_prefs(drx_core::keys::sp::FRIENDS);
+        let _guard = self.inner.shared_lock.lock().expect("shared prefs lock");
+        let mut prefs = match std::fs::read_to_string(&path) {
+            Ok(xml) => SharedPrefs::parse(&xml)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SharedPrefs::default(),
+            Err(e) => return Err(crate::AppError::Other(e.to_string())),
+        };
+        prefs.values.insert("pinned".into(), SpValue::String(json));
+        drx_core::paths::write_atomic(&path, prefs.to_xml().as_bytes())
+            .map_err(|e| crate::AppError::Other(e.to_string()))
+    }
+
     fn save_friends(&self, f: &Friends) {
         let (list, dismissed) = (f.friends_json(), f.dismissed());
         self.edit_shared_prefs(drx_core::keys::sp::FRIENDS, move |p| {

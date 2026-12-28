@@ -48,8 +48,7 @@ fn body_of(p: &drx_app::chats::ChatPreview) -> String {
     }
 }
 
-fn check(ui: &MainWindow, app: &App, platform: Option<&Platform>) {
-    let previews = app.chat_previews();
+fn check(ui: &MainWindow, app: &App, platform: Option<&Platform>, previews: &[drx_app::chats::ChatPreview]) {
     let newest = previews
         .iter()
         .filter(|p| !p.mine)
@@ -96,31 +95,23 @@ fn check(ui: &MainWindow, app: &App, platform: Option<&Platform>) {
     }
 }
 
-/// Follows the chats from a little after launch.
+/// One background query serves both the friends list and notifications.
 pub fn start(ui: &MainWindow, app: &App, platform: Option<Arc<Platform>>) {
-    if app.friends().is_none() {
-        return;
-    }
-    let (app2, ui_w) = (app.clone(), ui.as_weak());
-    slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
-        app2.start_chats_live();
-        let Some(mut rx) = app2.chats_version() else {
-            return;
-        };
-        if let Some(ui) = ui_w.upgrade() {
-            check(&ui, &app2, platform.as_deref());
+    let (worker, weak) = (app.clone(), ui.as_weak());
+    app.runtime().spawn(async move {
+        if worker.friends().is_none() { return; }
+        let Some(mut updates) = worker.chats_version() else { return };
+        worker.start_chats_live();
+        loop {
+            updates.borrow_and_update();
+            let a = worker.clone();
+            let Ok(rows) = tokio::task::spawn_blocking(move || a.chat_previews()).await else { break };
+            let (a, pl) = (worker.clone(), platform.clone());
+            if weak.upgrade_in_event_loop(move |ui| {
+                check(&ui, &a, pl.as_deref(), &rows);
+                crate::friends_view::chat_updated(&ui, &a, rows);
+            }).is_err() || updates.changed().await.is_err() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
-        let (app3, ui_w2) = (app2.clone(), ui_w.clone());
-        app2.runtime().spawn(async move {
-            while rx.changed().await.is_ok() {
-                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                let (app4, ui_w3, pl) = (app3.clone(), ui_w2.clone(), platform.clone());
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_w3.upgrade() {
-                        check(&ui, &app4, pl.as_deref());
-                    }
-                });
-            }
-        });
     });
 }

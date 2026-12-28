@@ -12,6 +12,7 @@ pub mod prefs;
 pub mod secrets;
 pub mod shared_prefs;
 pub mod store;
+pub mod vk_exclusions;
 
 pub use error::{CoreError, Result};
 

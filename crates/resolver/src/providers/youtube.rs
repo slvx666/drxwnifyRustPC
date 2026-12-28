@@ -275,6 +275,23 @@ impl YouTube {
         }
     }
 
+    async fn song_response(&self, text: &str) -> Result<Value, ProviderError> {
+        self.post(
+            "search",
+            &WEB_REMIX,
+            json!({ "query": text, "params": FILTER_SONG.replace("%3D", "=") }),
+        )
+        .await
+    }
+
+    pub async fn search_songs(
+        &self,
+        text: &str,
+    ) -> Result<Vec<super::yt_browse::YtItem>, ProviderError> {
+        super::yt_browse::search_songs(&self.song_response(text).await?)
+            .ok_or_else(|| ProviderError("YouTube Music: missing search results".into()))
+    }
+
     async fn visitor_data(&self) -> Option<String> {
         let mut v = self.visitor.lock().await;
         if let Some(x) = v.as_ref() {
@@ -442,10 +459,12 @@ impl YouTube {
                 .pointer("/playerConfig/audioConfig/loudnessDb")
                 .and_then(Value::as_f64)
             {
-                self.loudness
-                    .lock()
-                    .expect("loudness")
-                    .insert(video.to_string(), l as f32);
+                let mut loudness = self.loudness.lock().expect("loudness");
+                if loudness.len() >= 256 {
+                    let streams = self.streams.lock().expect("streams");
+                    loudness.retain(|id, _| streams.contains_key(id));
+                }
+                loudness.insert(video.to_string(), l as f32);
             }
             if let Some((url, kbps)) = best_audio(&v) {
                 // A client's URL can point at a googlevideo server that is unreachable from here or answers 403
@@ -505,13 +524,7 @@ impl AudioProvider for YouTube {
         if text.trim().is_empty() {
             return Ok(None);
         }
-        let v = self
-            .post(
-                "search",
-                &WEB_REMIX,
-                json!({ "query": text, "params": FILTER_SONG.replace("%3D", "=") }),
-            )
-            .await?;
+        let v = self.song_response(&text).await?;
         let cands = parse_search(&v);
         for m in ranked(q, &cands, YT_DURATION_GAP_S, 3) {
             let c = cands.iter().find(|c| c.id == m.id);
@@ -519,10 +532,12 @@ impl AudioProvider for YouTube {
             let Some((stream, kbps)) = self.player(&m.id).await else {
                 continue;
             };
-            self.streams
-                .lock()
-                .expect("streams")
-                .insert(m.id.clone(), (stream, Instant::now()));
+            super::cache_stream(
+                &mut self.streams.lock().expect("streams"),
+                m.id.clone(),
+                stream,
+                STREAM_TTL,
+            );
             return Ok(Some(ProviderMatch {
                 provider: ProviderId::Youtube,
                 track_id: m.id.clone(),
@@ -534,6 +549,10 @@ impl AudioProvider for YouTube {
             }));
         }
         Ok(None)
+    }
+
+    fn invalidate(&self, track_id: &str) {
+        self.streams.lock().expect("streams").remove(track_id);
     }
 
     async fn stream(
@@ -548,10 +567,12 @@ impl AudioProvider for YouTube {
         }
         let got = self.player(&m.track_id).await;
         if let Some((s, _)) = &got {
-            self.streams
-                .lock()
-                .expect("streams")
-                .insert(m.track_id.clone(), (s.clone(), Instant::now()));
+            super::cache_stream(
+                &mut self.streams.lock().expect("streams"),
+                m.track_id.clone(),
+                s.clone(),
+                STREAM_TTL,
+            );
         }
         Ok(got.map(|(s, _)| s))
     }

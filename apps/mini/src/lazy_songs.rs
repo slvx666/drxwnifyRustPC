@@ -14,9 +14,13 @@ pub struct LazySongs {
     handle: Cell<ListHandle>,
     len: Cell<usize>,
     pages: RefCell<HashMap<usize, Vec<SongRow>>>,
+    fetching: RefCell<HashMap<usize, tokio::task::JoinHandle<()>>>,
     /// Rows drawn without their cover yet: only these are redrawn when covers arrive, so rows that have theirs
     /// never blink (resetting the whole model made every cover reload and the list flicker).
     missing: RefCell<HashSet<usize>>,
+    badges: RefCell<HashMap<usize, bool>>,
+    request: Cell<u64>,
+    pending: RefCell<Option<tokio::task::JoinHandle<()>>>,
     notify: ModelNotify,
 }
 
@@ -29,13 +33,21 @@ impl LazySongs {
             handle: Cell::new(handle),
             len: Cell::new(len),
             pages: RefCell::default(),
+            fetching: RefCell::default(),
             missing: RefCell::default(),
+            badges: RefCell::default(),
+            request: Cell::new(0),
+            pending: RefCell::default(),
             notify: ModelNotify::default(),
         }
     }
 
     pub fn handle(&self) -> ListHandle {
         self.handle.get()
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.request.get()
     }
 
     pub fn len(&self) -> usize {
@@ -50,6 +62,7 @@ impl LazySongs {
         self.handle.set(self.app.open_list(spec));
         self.len.set(0);
         self.pages.borrow_mut().clear();
+        self.badges.borrow_mut().clear();
         self.missing.borrow_mut().clear();
         self.notify.reset();
         self.load_async();
@@ -57,25 +70,57 @@ impl LazySongs {
 
     /// Rows may have updated status (e.g. download finished).
     pub fn refresh(&self) {
-        self.notify.reset();
+        // Only rows Slint actually requested can have a stale badge.
+        let changed: Vec<_> = self
+            .badges
+            .borrow()
+            .iter()
+            .filter_map(|(&i, &was)| {
+                let pages = self.pages.borrow();
+                let row = pages.get(&(i / PAGE))?.get(i % PAGE)?;
+                (was != self.app.is_downloaded(&row.id)).then_some(i)
+            })
+            .collect();
+        for row in changed {
+            self.notify.row_changed(row);
+        }
     }
 
     /// The rows changed: counted again in the background; the rows on screen stay until the new ones come.
     pub fn invalidate(&self) {
-        self.load_async();
+        if crate::nav::list_active() {
+            self.load_async();
+        }
     }
 
     fn load_async(&self) {
+        for (_, task) in self.fetching.borrow_mut().drain() {
+            task.abort();
+        }
         let (app, h) = (self.app.clone(), self.handle.get());
-        self.app.runtime().spawn(async move {
+        if let Some(task) = self.pending.take() {
+            task.abort();
+        }
+        let request = self.request.get().wrapping_add(1);
+        self.request.set(request);
+        let generation = crate::nav::generation();
+        let task = self.app.runtime().spawn(async move {
             let len = app.list_len(h).await.unwrap_or(0);
-            let first = app.list_rows(h, 0..PAGE.min(len)).await.unwrap_or_default();
+            let first = if len == 0 {
+                Vec::new()
+            } else {
+                app.list_rows(h, 0..PAGE.min(len)).await.unwrap_or_default()
+            };
             let _ = slint::invoke_from_event_loop(move || {
-                if let Some(m) = crate::nav::songs() {
+                if generation == crate::nav::generation()
+                    && let Some(m) = crate::nav::songs()
+                    && m.request.get() == request
+                {
                     m.loaded(h, len, first);
                 }
             });
         });
+        self.pending.replace(Some(task));
     }
 
     /// The background count and first rows of list `h` came.
@@ -83,6 +128,7 @@ impl LazySongs {
         if h != self.handle.get() {
             return;
         }
+        crate::nav::before_rows_change();
         self.len.set(len);
         {
             let mut pages = self.pages.borrow_mut();
@@ -91,6 +137,7 @@ impl LazySongs {
                 pages.insert(0, first);
             }
         }
+        self.badges.borrow_mut().clear();
         self.missing.borrow_mut().clear();
         self.notify.reset();
         crate::nav::list_loaded(h);
@@ -137,6 +184,45 @@ impl LazySongs {
         }
     }
 
+    fn cache_page(&self, page: usize, rows: Vec<SongRow>) {
+            let mut pages = self.pages.borrow_mut();
+            // Keep memory bounded: a handful of pages around what is on screen.
+            if pages.len() >= 10 {
+                pages.retain(|p, _| p.abs_diff(page) <= 4);
+                self.missing.borrow_mut().retain(|i| pages.contains_key(&(i / PAGE)));
+                self.badges.borrow_mut().retain(|i, _| pages.contains_key(&(i / PAGE)));
+            }
+            pages.insert(page, rows);
+    }
+
+    // Drawing never waits on the database. Drop requests left behind by a long scroll.
+    fn request_page(&self, page: usize) {
+        let mut jobs = self.fetching.borrow_mut();
+        if jobs.contains_key(&page) { return; }
+        jobs.retain(|p, job| {
+            if p.abs_diff(page) <= 2 { return true; }
+            job.abort();
+            false
+        });
+        let (h, rev, app) = (self.handle.get(), self.request.get(), self.app.clone());
+        let start = page * PAGE;
+        let end = (start + PAGE).min(self.len());
+        let task = self.app.runtime().spawn(async move {
+            let result = app.list_rows(h, start..end).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(model) = crate::nav::songs() else { return };
+                if model.handle() != h || model.request.get() != rev { return; }
+                model.fetching.borrow_mut().remove(&page);
+                if let Ok(rows) = result {
+                    let count = rows.len();
+                    model.cache_page(page, rows);
+                    for i in start..start + count { model.notify.row_changed(i); }
+                }
+            });
+        });
+        jobs.insert(page, task);
+    }
+
     pub fn row(&self, i: usize) -> Option<SongRow> {
         if i >= self.len.get() {
             return None;
@@ -151,12 +237,7 @@ impl LazySongs {
                         .list_rows(self.handle.get(), page * PAGE..(page + 1) * PAGE),
                 )
                 .unwrap_or_default();
-            let mut pages = self.pages.borrow_mut();
-            // Keep memory bounded: a handful of pages around what is on screen.
-            if pages.len() > 32 {
-                pages.clear();
-            }
-            pages.insert(page, rows);
+            self.cache_page(page, rows);
         }
         self.pages
             .borrow()
@@ -174,8 +255,14 @@ impl Model for LazySongs {
     }
 
     fn row_data(&self, row: usize) -> Option<SongItem> {
+        if row >= self.len() { return None; }
+        if !self.pages.borrow().contains_key(&(row / PAGE)) {
+            self.request_page(row / PAGE);
+            return Some(SongItem { index: row as i32 + 1, ..Default::default() });
+        }
         self.row(row).map(|r| {
             let is_dl = self.app.is_downloaded(&r.id);
+            self.badges.borrow_mut().insert(row, is_dl);
             let cover = r.thumbnail.as_deref().and_then(|u| {
                 crate::cover_r(
                     &self.app,

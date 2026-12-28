@@ -1,12 +1,60 @@
 //! The lyrics view (the player bar's microphone): every line of the playing track's lyrics; synced ones follow the
 //! song (a click on a line seeks there). The right panel's «ТЕКСТ» shows the sung line and the next one.
 
-use crate::{LyricLine, MainWindow};
+use crate::{LyricLine, LyricsPrefs, MainWindow};
 use drx_app::App;
+use drx_core::prefs::PrefValue;
 use drx_lyrics::Lyrics;
 use slint::{ComponentHandle, ModelRc, VecModel};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
+
+const PREF_SIZE: &str = "lyricsTextSize";
+const PREF_ALIGN: &str = "lyricsTextPosition";
+const PREF_SEEK: &str = "lyricsClick";
+
+fn clamp_size(size: i32) -> i32 {
+    size.clamp(12, 48)
+}
+
+fn align_from_str(s: &str) -> i32 {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "LEFT" => 0,
+        "RIGHT" => 2,
+        _ => 1,
+    }
+}
+
+fn align_to_str(align: i32) -> &'static str {
+    match align {
+        0 => "LEFT",
+        2 => "RIGHT",
+        _ => "CENTER",
+    }
+}
+
+fn normalize_align(align: i32) -> i32 {
+    match align {
+        0 => 0,
+        2 => 2,
+        _ => 1,
+    }
+}
+
+fn load_prefs(app: &App) -> (i32, i32, bool) {
+    let size = app
+        .pref_f32(PREF_SIZE)
+        .filter(|v| v.is_finite())
+        .map(|v| clamp_size(v.round() as i32))
+        .unwrap_or(24);
+    let align = app
+        .pref_string(PREF_ALIGN)
+        .map(|s| align_from_str(&s))
+        .unwrap_or(1);
+    let seek = app.pref_bool(PREF_SEEK).unwrap_or(true);
+    (size, align, seek)
+}
 
 thread_local! {
     /// The lyrics on screen and the track they belong to, with when it started (for «still looking»).
@@ -84,9 +132,54 @@ fn tick(ui: &MainWindow, app: &App) {
 }
 
 pub fn wire(ui: &MainWindow, app: &App) {
+    let (init_size, init_align, init_seek) = load_prefs(app);
     {
-        let app2 = app.clone();
-        ui.on_lyrics_seek(move |ms| app2.seek(f64::from(ms.max(0)) / 1000.0));
+        let g = ui.global::<LyricsPrefs>();
+        g.set_size(init_size);
+        g.set_align(init_align);
+        g.set_seek(init_seek);
+    }
+    let state = Rc::new(Cell::new((init_size, init_align, init_seek)));
+    {
+        let (app2, ui_w, state) = (app.clone(), ui.as_weak(), state.clone());
+        ui.global::<LyricsPrefs>()
+            .on_change(move |size, align, seek| {
+                let size = clamp_size(size);
+                let align = normalize_align(align);
+                let (prev_size, prev_align, prev_seek) = state.get();
+                if let Some(ui) = ui_w.upgrade() {
+                    let g = ui.global::<LyricsPrefs>();
+                    if g.get_size() != size {
+                        g.set_size(size);
+                    }
+                    if g.get_align() != align {
+                        g.set_align(align);
+                    }
+                    if g.get_seek() != seek {
+                        g.set_seek(seek);
+                    }
+                }
+                if size != prev_size {
+                    let _ = app2.set_pref(PREF_SIZE, PrefValue::Float(size as f32));
+                }
+                if align != prev_align {
+                    let _ =
+                        app2.set_pref(PREF_ALIGN, PrefValue::String(align_to_str(align).into()));
+                }
+                if seek != prev_seek {
+                    let _ = app2.set_pref(PREF_SEEK, PrefValue::Bool(seek));
+                }
+                state.set((size, align, seek));
+            });
+    }
+    {
+        let (app2, state) = (app.clone(), state);
+        ui.on_lyrics_seek(move |ms| {
+            if !state.get().2 {
+                return;
+            }
+            app2.seek(f64::from(ms.max(0)) / 1000.0);
+        });
     }
     {
         let (app2, ui_w) = (app.clone(), ui.as_weak());

@@ -356,13 +356,15 @@ impl App {
         let me = f.me();
         let c = store.db.lock().expect("chat db");
         let Ok(mut st) = c.prepare(
-            "SELECT m.peer, m.text, m.ts, m.mine, m.music,
-                 (SELECT count(*) FROM message u WHERE u.owner = m.owner AND u.peer = m.peer AND u.mine = 0
-                     AND u.read = 0 AND u.deleted = 0 AND u.ts > coalesce((SELECT max(y.ts) FROM message y
-                         WHERE y.owner = m.owner AND y.peer = m.peer AND y.mine = 1), 0))
-             FROM message m WHERE m.owner = ?1 AND m.deleted = 0 AND m.ts = (SELECT max(x.ts) FROM message x
-                 WHERE x.owner = m.owner AND x.peer = m.peer AND x.deleted = 0)
-             GROUP BY m.peer ORDER BY m.ts DESC",
+            "WITH peers AS (
+                SELECT peer, max(ts) FILTER (WHERE deleted = 0) AS latest, coalesce(max(ts) FILTER (WHERE mine = 1), 0) AS sent
+                FROM message WHERE owner = ?1 GROUP BY peer
+             )
+             SELECT m.peer, m.text, m.ts, m.mine, m.music,
+                 (SELECT count(*) FROM message u WHERE u.owner = ?1 AND u.peer = p.peer
+                  AND u.mine = 0 AND u.read = 0 AND u.deleted = 0 AND u.ts > p.sent)
+             FROM peers p JOIN message m ON m.owner = ?1 AND m.peer = p.peer AND m.ts = p.latest
+             WHERE m.deleted = 0 GROUP BY p.peer ORDER BY p.latest DESC",
         ) else {
             return Vec::new();
         };
@@ -695,6 +697,15 @@ impl App {
         self.chat_store()
             .zip(self.friends())
             .ok_or_else(|| crate::AppError::Other("нет профиля друзей".into()))
+    }
+
+    pub fn send_card(&self, peer: &str, text: &str, card: &ChatMusic, reply: Option<&str>) -> crate::AppResult<()> {
+        let mut m = serde_json::json!({"k":card.kind,"id":card.id,"t":card.title,"a":card.by});
+        if let Some(url) = card.cover.as_ref().filter(|s| s.starts_with("https://") || s.starts_with("http://")) {
+            m["i"] = serde_json::json!(url);
+        }
+        if card.duration_ms > 0 { m["d"] = serde_json::json!(card.duration_ms); }
+        self.send_message(peer, text, Some(m), reply)
     }
 
     /// Sends a track to a friend as a music card (ChatHub.sendMusic): the card plays on their side too.

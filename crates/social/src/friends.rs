@@ -651,6 +651,36 @@ impl Friends {
         }
     }
 
+    /// Read our own latest published portrait, including a copy sent to a current friend.
+    pub async fn refresh_my_portrait(&self) {
+        let me = self.me();
+        let prefix = format!("{D_PREFIX}portrait");
+        let mut tags = vec![prefix.clone()];
+        tags.extend(self.inner.state.borrow().friends.iter().take(MAX_FRIENDS_ENCRYPTED)
+            .map(|f| format!("{prefix}:{}", f.pubkey)));
+        let query = json!({"kinds":[KIND_APP_DATA],"authors":[me],"#d":tags});
+        let events = self.pool().query(vec![query], Duration::from_secs(4)).await;
+        let Some(e) = events.iter().filter(|e| e.pubkey == me && e.tag("d")
+            .is_some_and(|d| tags.iter().any(|t| t == d))).max_by_key(|e| (e.created_at, !e.content.is_empty())) else { return };
+        let recipient = e.tag("d").and_then(|d| d.strip_prefix(&prefix)).and_then(|tail| tail.strip_prefix(':'));
+        let content = match recipient {
+            Some(key) if !e.content.is_empty() => {
+                let Ok(text) = self.inner.keys.decrypt(key, &e.content) else { return };
+                text
+            }
+            _ => e.content.clone(),
+        };
+        let portrait = crate::portrait::unpack(&content);
+        if portrait.is_none() && !content.is_empty() { return; }
+        self.inner.state.send_if_modified(|s| {
+            let data = s.data.entry(me).or_default();
+            if data.stamps.get("portrait").copied().unwrap_or(0) > e.created_at { return false; }
+            data.stamps.insert("portrait".into(), e.created_at);
+            data.portrait = portrait;
+            true
+        });
+    }
+
     pub fn stop_live(&self) {
         for t in self.inner.live.lock().expect("live").drain(..) {
             t.abort();

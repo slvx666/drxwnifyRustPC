@@ -16,6 +16,7 @@ pub mod lists;
 pub mod playback;
 pub mod playlists;
 pub mod radio;
+pub mod recents;
 pub mod rooms;
 pub mod sleep;
 pub mod sound;
@@ -28,6 +29,7 @@ mod search;
 pub mod social;
 pub mod songs;
 mod stats;
+mod vk_library;
 pub mod yt;
 
 pub use accounts::AccountState;
@@ -37,10 +39,12 @@ use drx_core::http::Http;
 use drx_core::paths::Profile;
 use drx_core::store::Store;
 use drx_transfer::backup::{self, Accounts, ImportOptions};
+pub use drx_transfer::backup::{BackupPreview, RestoreChoices};
 pub use edition::{Edition, EditionProfile};
 pub use home::{HomeAlbum, HomeFeed, HomeRow, HomeRowKind};
 pub use lists::{ListHandle, ListHeader, ListSpec, SongRow, TopPeriod};
 pub use playback::{NowPlaying, Playable, Repeat};
+pub use recents::{RecentEntry, RecentKind};
 pub use search::{SearchOutcome, SearchSource, fold, link_page, share_text};
 pub use stats::{
     HistoryEntry, StatItem, StatPeriod, StatSong, Stats, history_group, wrapped_playlist,
@@ -193,7 +197,8 @@ struct Inner {
     headers: Mutex<HashMap<ListHandle, ListHeader>>,
     /// One home build at a time.
     home_lock: tokio::sync::Mutex<()>,
-    clients: accounts::Clients,
+    clients: RwLock<Arc<accounts::Clients>>,
+    restore_lock: tokio::sync::Mutex<()>,
     images: drx_core::images::Images,
     /// One writer at a time for the Android shared-prefs files (cross_catalog, vk_saved_tracks).
     shared_lock: Mutex<()>,
@@ -212,14 +217,17 @@ struct Inner {
     sleep: watch::Sender<sleep::SleepState>,
     downloads_version: watch::Sender<u64>,
     download_progress: watch::Sender<downloads::DownloadProgress>,
-    download_queue: Mutex<std::collections::VecDeque<drx_catalog::model::Track>>,
-    download_running: std::sync::atomic::AtomicBool,
+    download_queue: Mutex<downloads::DownloadQueue>,
+    download_index: Mutex<()>,
     sleep_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     chats: std::sync::OnceLock<Option<Arc<chats::ChatStore>>>,
     /// `settings.preferences_pb` in memory (see `prefs_cache`).
     prefs: prefs_cache::PrefsCache,
+    /// Recent album/EP/artist entries (not saved in the SQLite library).
+    recents: recents::Recents,
     /// YouTube Music pages (no account).
     yt: std::sync::OnceLock<Arc<drx_resolver::providers::youtube::YouTube>>,
+    sc: std::sync::OnceLock<Arc<drx_resolver::providers::soundcloud::SoundCloud>>,
 }
 
 /// The running core. Cheap to clone; UIs call the async methods through [`App::runtime`].
@@ -258,7 +266,8 @@ impl App {
             remote: Mutex::default(),
             headers: Mutex::default(),
             home_lock: tokio::sync::Mutex::new(()),
-            clients: accounts::Clients::default(),
+            clients: RwLock::default(),
+            restore_lock: tokio::sync::Mutex::new(()),
             images,
             shared_lock: Mutex::new(()),
             known: Mutex::default(),
@@ -273,12 +282,14 @@ impl App {
             downloads_version: watch::channel(0).0,
             download_progress: watch::channel(downloads::DownloadProgress::default()).0,
             download_queue: Mutex::default(),
-            download_running: std::sync::atomic::AtomicBool::new(false),
+            download_index: Mutex::default(),
             sleep_task: Mutex::default(),
             chats: std::sync::OnceLock::new(),
             lists: lists::Lists::default(),
             prefs: prefs_cache::PrefsCache::new(profile.prefs_pb()),
+            recents: recents::Recents::new(profile.root()),
             yt: std::sync::OnceLock::new(),
+            sc: std::sync::OnceLock::new(),
             profile,
             edition,
             store: RwLock::new(store),
@@ -289,6 +300,7 @@ impl App {
             inner,
             runtime: Arc::new(runtime),
         };
+        app.update_vk_visibility()?;
         app.watch_tables();
         app.install_providers();
         app.restore_shuffle_repeat();
@@ -448,7 +460,7 @@ impl App {
                 let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
                 Ok(LibraryCounts {
                     songs: n("SELECT count(*) FROM song WHERE inLibrary IS NOT NULL")?,
-                    liked: n(&format!("SELECT count(*) FROM {}", lists::LIKED_UNIQUE))?,
+                    liked: n(&format!("SELECT count(*) FROM {}", lists::liked_unique(c)))?,
                     playlists: n("SELECT count(*) FROM playlist")?,
                     artists: n("SELECT count(*) FROM artist WHERE bookmarkedAt IS NOT NULL")?,
                     history_events: n("SELECT count(*) FROM event")?,
@@ -508,8 +520,53 @@ impl App {
 
     /// Runs a command.
     pub async fn run(&self, cmd: Command) -> AppResult<CommandOutcome> {
+        self.run_with_choices(cmd, None).await
+    }
+
+    /// Before starting any profile-bound services, so in-flight social or playback tasks
+    /// from a different login can never write to the newly imported database.
+    pub fn restore_profile(
+        profile: &Profile,
+        path: &std::path::Path,
+        choices: &RestoreChoices,
+    ) -> AppResult<()> {
+        backup::import_selected(path, profile, &ImportOptions::default(), Some(choices))?;
+        Ok(())
+    }
+
+    pub async fn preview_backup(&self, path: PathBuf) -> AppResult<BackupPreview> {
+        let scratch = self.inner.profile.cache_dir();
+        Ok(
+            tokio::task::spawn_blocking(move || backup::preview(&path, &scratch))
+                .await
+                .map_err(|e| AppError::Other(e.to_string()))??,
+        )
+    }
+
+    pub async fn restore_selected(
+        &self,
+        path: PathBuf,
+        choices: RestoreChoices,
+    ) -> AppResult<CommandOutcome> {
+        self.run_with_choices(
+            Command::ImportBackup {
+                path,
+                keep_youtube_session: false,
+            },
+            Some(choices),
+        )
+        .await
+    }
+
+    async fn run_with_choices(
+        &self,
+        cmd: Command,
+        choices: Option<RestoreChoices>,
+    ) -> AppResult<CommandOutcome> {
+        let _one_transfer = self.inner.restore_lock.lock().await;
         match cmd {
             Command::CreateBackup { path } => {
+                self.flush_prefs();
                 let profile = self.inner.profile.clone();
                 tokio::task::spawn_blocking(move || backup::create_backup(&profile, &path))
                     .await
@@ -537,7 +594,7 @@ impl App {
                 let result = {
                     let profile = profile.clone();
                     tokio::task::spawn_blocking(move || {
-                        backup::import_android_backup(&path, &profile, &opts)
+                        backup::import_selected(&path, &profile, &opts, choices.as_ref())
                     })
                     .await
                     .map_err(|e| AppError::Other(e.to_string()))?
@@ -546,8 +603,15 @@ impl App {
                 self.inner.prefs.invalidate();
                 let store = Store::open(&profile.song_db())?;
                 *self.inner.store.write().expect("store lock") = store;
-                // New sessions came with the backup: rebuild the clients and audio sources.
-                // (The VK client is created once per run; a new import needs a restart to switch accounts.)
+                if result.is_ok() {
+                    // Requests from the previous profile can only populate its own detached cache.
+                    *self.inner.clients.write().expect("clients") = Arc::default();
+                    self.inner.known.lock().expect("known").clear();
+                    self.inner.remote.lock().expect("remote").clear();
+                    self.inner.headers.lock().expect("headers").clear();
+                    let _ = std::fs::remove_file(profile.root().join("home_feed.json"));
+                }
+                self.update_vk_visibility()?;
                 self.install_providers();
                 self.watch_tables();
                 self.inner.lists.clear();
@@ -569,10 +633,22 @@ impl App {
     /// artists, then the accounts' playlists (after [`App::refresh_remote_library`]).
     pub async fn library_entries(&self) -> AppResult<Vec<LibraryEntry>> {
         let mut entries = self.db_library_entries().await?;
-        let accounts = self.account_entries();
+        let mut accounts = self.account_entries();
+        if self.edition().edition == Edition::Mini {
+            let main = self.primary_likes().entry_id();
+            accounts.retain(|e| Some(&e.id) == main.as_ref());
+            entries.retain(|e| e.kind != LibraryKind::Top && (accounts.is_empty() || e.kind != LibraryKind::Liked));
+            if let Some(mut liked) = accounts.pop() {
+                liked.title = "Любимые треки".into();
+                entries.insert(0, liked);
+            }
+        }
         let at = 1.min(entries.len());
         entries.splice(at..at, accounts);
         entries.extend(self.remote_entries());
+        if self.edition().edition == Edition::Mini {
+            self.merge_recent_entries(&mut entries).await;
+        }
         Ok(entries)
     }
 
@@ -596,7 +672,7 @@ impl App {
         match view.sort {
             MixSort::Added => rest.sort_by_key(|e| e.added_ms),
             MixSort::Updated => rest.sort_by_key(|e| e.updated_ms),
-            MixSort::Name => rest.sort_by_key(|e| e.title.to_lowercase()),
+            MixSort::Name => rest.sort_by_cached_key(|e| e.title.to_lowercase()),
         }
         // Newest/«Я…» first when descending; rows without a date (account playlists) keep their order at the end.
         if view.descending {
@@ -621,10 +697,7 @@ impl App {
 
     /// The saved library view (phone keys: `chipSortType`, `mixSortType`, `albumSortDescending`).
     pub fn library_view_saved(&self) -> LibraryView {
-        let prefs = std::fs::read(self.inner.profile.prefs_pb())
-            .ok()
-            .and_then(|b| drx_core::prefs::Prefs::decode(&b).ok())
-            .unwrap_or_default();
+        let prefs = self.prefs_now();
         LibraryView {
             filter: match prefs.get_str("chipSortType") {
                 Some("PLAYLISTS") => Some(LibraryGroup::Playlists),
@@ -667,7 +740,7 @@ impl App {
         Ok(self
             .store()
             .call(move |c| {
-                let liked: i64 = c.query_row(&format!("SELECT count(*) FROM {}", lists::LIKED_UNIQUE), [], |r| r.get(0))?;
+                let liked: i64 = c.query_row(&format!("SELECT count(*) FROM {}", lists::liked_unique(c)), [], |r| r.get(0))?;
                 let mut out = vec![
                     LibraryEntry {
                         kind: LibraryKind::Liked,
@@ -963,6 +1036,15 @@ impl App {
                 let start = range.start.min(end);
                 rows[start..end].iter().map(row_of).collect()
             };
+            // The account's "My music" contains saved songs by definition. It may have
+            // no local song rows yet, which previously made the first click add a second like.
+            if matches!(spec, ListSpec::VkMyMusic)
+                || (self.edition().edition == Edition::Mini && matches!(spec, ListSpec::SpotifyLiked | ListSpec::YandexLiked)) {
+                for r in &mut out {
+                    r.liked = true;
+                }
+                return Ok(out);
+            }
             let flags = self
                 .liked_flags(out.iter().map(|r| r.id.clone()).collect())
                 .await;
@@ -987,10 +1069,12 @@ impl App {
                 continue;
             }
             match id {
-                "SOUNDCLOUD" => list.push(Arc::new(
-                    drx_resolver::providers::soundcloud::SoundCloud::new(self.inner.http.clone()),
+                "SOUNDCLOUD" => list.push(self.sc()),
+                "YOUTUBE" => list.push(self.yt()),
+                "BANDCAMP" => list.push(Arc::new(
+                    drx_resolver::providers::bandcamp::Bandcamp::new(self.inner.http.clone()),
                 )),
-                "YOUTUBE" => list.push(Arc::new(drx_resolver::providers::youtube::YouTube::new(
+                "AUDIUS" => list.push(Arc::new(drx_resolver::providers::audius::Audius::new(
                     self.inner.http.clone(),
                 ))),
                 "VK" => {
@@ -1002,6 +1086,7 @@ impl App {
             }
         }
         *self.inner.playback.providers.lock().expect("providers") = list;
+        self.inner.playback.clear_streams();
     }
 
     pub fn has_vk(&self) -> bool {
@@ -1191,6 +1276,12 @@ impl App {
     }
     pub fn set_volume(&self, v: f32) {
         self.inner.playback.set_volume(v);
+    }
+    pub fn queue_position(&self) -> (usize,usize) {
+        self.inner.playback.queue_position()
+    }
+    pub fn queue_panel(&self, limit:usize) -> (Vec<drx_catalog::model::Track>,usize,usize) {
+        self.inner.playback.queue_window(0,limit.saturating_add(1))
     }
     /// The whole queue and the playing index.
     pub fn queue(&self) -> (Vec<drx_catalog::model::Track>, usize) {

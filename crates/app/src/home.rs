@@ -106,7 +106,7 @@ fn norm(s: &str) -> String {
 }
 
 /// "artist|title" without the version part (HomeFeed.trackKey).
-fn track_key(artist: &str, title: &str) -> String {
+pub(crate) fn track_key(artist: &str, title: &str) -> String {
     let t = title.to_lowercase();
     let t = t.split(" (").next().unwrap_or("");
     let t = t.split(" - ").next().unwrap_or("");
@@ -341,6 +341,29 @@ impl App {
     pub fn home_cached(&self) -> Option<HomeFeed> {
         let bytes = std::fs::read(self.home_file()).ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Local starting points for track radio, independent of the catalog network.
+    pub async fn quick_picks(&self) -> Option<HomeRow> {
+        let mut picks = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for spec in [crate::ListSpec::Top { period: self.top_period(), size: self.top_size() }, crate::ListSpec::LikedSongs] {
+            let handle = self.open_list(spec);
+            let rows = self.list_rows(handle, 0..24).await.unwrap_or_default();
+            self.close_list(handle);
+            for row in rows {
+                let t = crate::playable_of(row).track;
+                if !t.id.is_empty() && seen.insert(crate::downloads::canonical_id(&t.id).into_owned()) {
+                    picks.push(t);
+                }
+                if picks.len() == 12 { break; }
+            }
+            if picks.len() == 12 { break; }
+        }
+        (!picks.is_empty()).then_some(HomeRow {
+            kind: HomeRowKind::Tracks, title: "Быстрый выбор".into(), artist_id: None,
+            tracks: picks, albums: Vec::new(), label: None,
+        })
     }
 
     /// The home page: the saved one while it is fresh, otherwise built anew (`force` = a refresh, new picks).

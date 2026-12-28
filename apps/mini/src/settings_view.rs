@@ -4,7 +4,7 @@
 use crate::{AccountRow, MainWindow, ThemeChip};
 use drx_app::App;
 use drx_catalog::model::Source;
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 fn key_of(s: Source) -> &'static str {
     match s {
@@ -123,7 +123,7 @@ fn sponsor_categories(app: &App) -> Vec<String> {
 
 pub fn fill_flags(ui: &MainWindow, app: &App) {
     use crate::discord_ui::{ADVANCED_KEY, BUTTON_KEY, TYPE_KEY, TYPES};
-    use drx_app::content::{AUDIO_QUALITY_KEY, COUNTRIES, LANGUAGES, QUALITIES, SYSTEM_DEFAULT};
+    use drx_app::content::{AUDIO_QUALITY_KEY, QUALITIES};
 
     let mut sound = Vec::new();
     let mut content = Vec::new();
@@ -138,7 +138,7 @@ pub fn fill_flags(ui: &MainWindow, app: &App) {
     sound.push(choice(
         AUDIO_QUALITY_KEY,
         "Качество звука",
-        "«Низкое» — меньший поток с YouTube (меньше трафика); «Авто» и «Высокое» берут лучший",
+        "Низкое качество экономит трафик YouTube и ускоряет подбор источника.",
         &names,
         QUALITIES.iter().map(|x| x.0 == q).collect(),
         "КАЧЕСТВО И ПОВЕДЕНИЕ",
@@ -173,14 +173,40 @@ pub fn fill_flags(ui: &MainWindow, app: &App) {
         "ЭКВАЛАЙЗЕР AUTOEQ",
     ));
 
+    let pick_mode = app
+        .pref_string(drx_app::content::PICK_MODE_KEY)
+        .unwrap_or_default();
+    let mode = match pick_mode.as_str() {
+        "SPEED" => 1,
+        "QUALITY" => 2,
+        _ => 0,
+    };
+    content.push(choice(
+        drx_app::content::PICK_MODE_KEY,
+        "Подбор источника",
+        if q == "LOW" {
+            "При низком качестве всегда используется быстрый старт."
+        } else {
+            "Быстрый старт учитывает порядок ниже. В режиме «Качество» Mini дольше ждёт лучший вариант."
+        },
+        &["Авто", "Быстрый старт", "Качество"],
+        (0..3).map(|i|i==mode).collect(),
+        "ВОСПРОИЗВЕДЕНИЕ",
+    ));
+
     // --- 2. Content flags ---
     let order = app.source_order();
     let n = order.len();
+    let first = order
+        .iter()
+        .position(|(id, _, on)| *on && (*id != "VK" || app.has_vk()));
     for (i, (id, label, on)) in order.into_iter().enumerate() {
         let hint = match (i, on) {
-            (_, false) => "Выключен: здесь не ищем",
-            (0, true) => "Ищем здесь первым",
-            _ => "Включён",
+            (_, false) => "Выключен",
+            (_, true) if id == "VK" && !app.has_vk() => "Нужен аккаунт ВК",
+            (_, true) if Some(i) == first => "Приоритет при равном качестве",
+            (_, true) if id == "AUDIUS" || id == "BANDCAMP" => "Дополнительный источник",
+            _ => "",
         };
         let opts = [
             if on {
@@ -211,44 +237,6 @@ pub fn fill_flags(ui: &MainWindow, app: &App) {
             },
         ));
     }
-    let lang = app
-        .pref_string(drx_app::content::CONTENT_LANGUAGE_KEY)
-        .unwrap_or_else(|| SYSTEM_DEFAULT.into());
-    let names: Vec<&str> = LANGUAGES.iter().map(|x| x.1).collect();
-    content.push(choice(
-        drx_app::content::CONTENT_LANGUAGE_KEY,
-        "Язык контента",
-        "Страницы и поиск YouTube Music",
-        &names,
-        LANGUAGES.iter().map(|x| x.0 == lang).collect(),
-        "РЕГИОН И КОНТЕНТ",
-    ));
-    let country = app
-        .pref_string(drx_app::content::CONTENT_COUNTRY_KEY)
-        .unwrap_or_else(|| SYSTEM_DEFAULT.into());
-    let names: Vec<&str> = COUNTRIES.iter().map(|x| x.1).collect();
-    content.push(choice(
-        drx_app::content::CONTENT_COUNTRY_KEY,
-        "Страна контента",
-        "Новые релизы, настроения и подборки YouTube Music",
-        &names,
-        COUNTRIES.iter().map(|x| x.0 == country).collect(),
-        "",
-    ));
-    content.push(switch(
-        drx_app::content::HIDE_EXPLICIT_KEY,
-        "Скрывать треки 18+ (explicit)",
-        "В поиске и на страницах YouTube",
-        app.hide_explicit(),
-        "",
-    ));
-    content.push(switch(
-        drx_app::content::HIDE_VIDEO_KEY,
-        "Скрывать видео",
-        "Клипы среди песен на страницах YouTube",
-        app.hide_video(),
-        "",
-    ));
     content.push(switch(
         "enableLrclib",
         "LRCLIB",
@@ -276,7 +264,7 @@ pub fn fill_flags(ui: &MainWindow, app: &App) {
     integrations.push(switch(
         crate::discord_ui::KEY,
         "Статус в Discord",
-        "Что играет — в профиле Discord (нужен запущенный Discord на этом ПК)",
+        "Показывать текущий трек, пока Discord открыт на ПК.",
         discord_on,
         "DISCORD",
     ));
@@ -478,6 +466,144 @@ pub fn fill_flags(ui: &MainWindow, app: &App) {
     g.set_content(ModelRc::new(VecModel::from(content)));
     g.set_integrations(ModelRc::new(VecModel::from(integrations)));
     g.set_privacy(ModelRc::new(VecModel::from(privacy)));
+    if !g.get_query().is_empty() {
+        find(ui, &g.get_query());
+    }
+}
+
+const SEARCH_LINKS: &[(i32, &str, &str, &str)] = &[
+    (
+        0,
+        "Оформление",
+        "Темы, тексты песен и запуск с Windows",
+        "тёмная день ночь автозапуск светлый режим фон цвета интерфейс размер шрифт выравнивание строка перемотка текст песни lyrics appearance theme startup",
+    ),
+    (
+        1,
+        "Звук",
+        "Эквалайзер, баланс, кроссфейд и второй выход",
+        "кабель громкость устройство дисторшн тишина нормализация звук eq каналы equalizer audio sound balance crossfade output",
+    ),
+    (
+        3,
+        "Подключения",
+        "Основной аккаунт, медиатека и интеграции",
+        "аккаунты профиль подключить spotify вк vk вконтакте яндекс yandex лайки likes accounts connections library",
+    ),
+    (
+        5,
+        "Резервные копии",
+        "Перенос с телефона и сохранение на ПК",
+        "восстановить бэкап импорт android копия backup архив экспорт transfer restore import export phone data данные",
+    ),
+    (
+        6,
+        "Горячие клавиши",
+        "Управление плеером с клавиатуры",
+        "кнопки сочетания хоткеи комбинации назначить hotkeys hot keys keyboard shortcuts keybindings",
+    ),
+];
+
+// Match drx_app::fold while reusing the same buffer for every row.
+fn append_search_text(out: &mut String, text: &str) {
+    let mut separate = !out.is_empty();
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            if separate && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(if ch == 'ё' { 'е' } else { ch });
+            separate = false;
+        } else if ch.is_whitespace() {
+            separate = true;
+        }
+    }
+}
+
+fn section_keywords(section: &str) -> &'static str {
+    match section {
+        "LAST.FM" => "ластфм ласт фм scrobbling скробблинг",
+        "DISCORD" => "дискорд статус presence rpc",
+        "ЭКВАЛАЙЗЕР AUTOEQ" => "equalizer eq",
+        _ => "",
+    }
+}
+
+fn search_matches(query: &str, text: &str) -> bool {
+    !query.is_empty() && query.split_whitespace().all(|word| text.contains(word))
+}
+
+fn matching_tabs<'a>(
+    query: &'a str,
+) -> impl Iterator<Item = (i32, &'static str, &'static str)> + 'a {
+    let mut text = String::new();
+    SEARCH_LINKS
+        .iter()
+        .filter_map(move |&(tab, title, detail, tags)| {
+            text.clear();
+            for field in [title, detail, tags] {
+                append_search_text(&mut text, field);
+            }
+            search_matches(query, &text).then_some((tab, title, detail))
+        })
+}
+
+fn find(ui: &MainWindow, raw: &str) {
+    let g = ui.global::<crate::SettingsUi>();
+    let query = drx_app::fold(raw);
+    let mut text = String::new();
+    let mut hits = Vec::new();
+    for (name, aliases, flags) in [
+        ("Звук", "sound audio", g.get_sound()),
+        ("Источники", "sources", g.get_content()),
+        (
+            "Подключения",
+            "интеграции integrations connections",
+            g.get_integrations(),
+        ),
+        ("Приватность", "privacy", g.get_privacy()),
+    ] {
+        let mut section = slint::SharedString::from(name);
+        let mut previous = slint::SharedString::default();
+        for mut item in flags.iter() {
+            if !item.header.is_empty() {
+                section = item.header.clone();
+            }
+            text.clear();
+            for field in [
+                name,
+                aliases,
+                section.as_str(),
+                section_keywords(&section),
+                item.label.as_str(),
+                item.hint.as_str(),
+            ] {
+                append_search_text(&mut text, field);
+            }
+            for option in item.options.iter() {
+                append_search_text(&mut text, &option);
+            }
+            if !search_matches(&query, &text) {
+                continue;
+            }
+            item.header = if previous == section {
+                "".into()
+            } else {
+                section.clone()
+            };
+            previous = section.clone();
+            hits.push(item);
+        }
+    }
+    let links = matching_tabs(&query)
+        .map(|(tab, title, detail)| crate::SettingsLink {
+            tab,
+            title: title.into(),
+            detail: detail.into(),
+        })
+        .collect::<Vec<_>>();
+    g.set_results(ModelRc::new(VecModel::from(hits)));
+    g.set_jumps(ModelRc::new(VecModel::from(links)));
 }
 
 fn set_flag(ui: &MainWindow, app: &App, key: &str, on: bool) {
@@ -516,6 +642,12 @@ fn set_flag(ui: &MainWindow, app: &App, key: &str, on: bool) {
 fn pick(ui: &MainWindow, app: &App, key: &str, i: usize) {
     use drx_core::prefs::PrefValue;
     match key {
+        drx_app::content::PICK_MODE_KEY => {
+            if let Some(value) = ["AUTO", "SPEED", "QUALITY"].get(i) {
+                let _ = app.set_pref(key, PrefValue::String(value.to_string()));
+                app.apply_content_prefs(drx_platform::user_locale());
+            }
+        }
         drx_app::HISTORY_DURATION_KEY => {
             if let Some(s) = HISTORY_SECONDS.get(i) {
                 let _ = app.set_pref(key, PrefValue::Float(*s));
@@ -584,17 +716,6 @@ fn pick(ui: &MainWindow, app: &App, key: &str, i: usize) {
                 app.apply_content_prefs(drx_platform::user_locale());
             }
         }
-        drx_app::content::CONTENT_LANGUAGE_KEY | drx_app::content::CONTENT_COUNTRY_KEY => {
-            let list: &[(&str, &str)] = if key == drx_app::content::CONTENT_LANGUAGE_KEY {
-                &drx_app::content::LANGUAGES
-            } else {
-                &drx_app::content::COUNTRIES
-            };
-            if let Some((v, _)) = list.get(i) {
-                let _ = app.set_pref(key, PrefValue::String((*v).into()));
-                app.apply_content_prefs(drx_platform::user_locale());
-            }
-        }
         crate::discord_ui::TYPE_KEY => {
             if let Some((v, _, _)) = crate::discord_ui::TYPES.get(i) {
                 let _ = app.set_pref(key, PrefValue::String((*v).into()));
@@ -628,7 +749,11 @@ fn pick(ui: &MainWindow, app: &App, key: &str, i: usize) {
                 Some("toggle") => {
                     let on = order.get(at).is_some_and(|s| s.2);
                     // At least one source stays on (otherwise nothing could play).
-                    if on && order.iter().filter(|s| s.2).count() <= 1 {
+                    if on
+                        && !order
+                            .iter()
+                            .any(|s| s.0 != id && s.2 && (s.0 != "VK" || app.has_vk()))
+                    {
                         ui.set_toast("Хотя бы один источник должен остаться включённым".into());
                     } else {
                         app.set_source_on(id, !on);
@@ -665,6 +790,12 @@ pub fn wire(ui: &MainWindow, app: &App) {
         });
     }
     let g = ui.global::<crate::SettingsUi>();
+    let weak = ui.as_weak();
+    g.on_find(move |query| {
+        if let Some(ui) = weak.upgrade() {
+            find(&ui, &query);
+        }
+    });
     {
         let (app2, ui_w) = (app.clone(), ui.as_weak());
         g.on_set_flag(move |key, on| {
@@ -718,4 +849,46 @@ pub fn apply_theme(ui: &MainWindow, app: &App) {
     let day = crate::themes::current_day(app);
     crate::themes::apply(ui, &crate::themes::current_theme_id(app), day);
     ui.set_day_theme(day);
+}
+
+#[cfg(test)]
+mod settings_search_tests {
+    use super::*;
+
+    #[test]
+    fn finds_section_links() {
+        for (raw, expected) in [
+            ("эквалайзер", 1),
+            ("equalizer", 1),
+            ("перенос", 5),
+            ("transfer", 5),
+            ("  горячие   клавиши ", 6),
+            ("keyboard shortcuts", 6),
+            ("ТЁМНАЯ", 0),
+        ] {
+            let query = drx_app::fold(raw);
+            assert!(
+                matching_tabs(&query).any(|(tab, _, _)| tab == expected),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_control_headers() {
+        for (header, raw) in [
+            ("Источники", "источник"),
+            ("LAST.FM", " last   fm "),
+            ("LAST.FM", "lastfm"),
+            ("DISCORD", "discord"),
+            ("DISCORD", "дискорд"),
+        ] {
+            let mut text = String::new();
+            append_search_text(&mut text, header);
+            append_search_text(&mut text, section_keywords(header));
+            assert!(search_matches(&drx_app::fold(raw), &text), "{raw}");
+            assert!(!search_matches(&drx_app::fold("   "), &text));
+            assert!(!search_matches(&drx_app::fold("discord lastfm"), &text));
+        }
+    }
 }

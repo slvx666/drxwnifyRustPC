@@ -355,3 +355,32 @@ pub fn downloads_dir() -> Option<std::path::PathBuf> {
         std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Downloads"))
     }
 }
+
+/// A restarted Mini must wait for the old process to release its database, tray and pipe.
+pub fn wait_for_restart(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // SAFETY: the handle is only used for synchronization and is closed exactly once.
+        unsafe {
+            match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                Ok(process) => {
+                    let result = WaitForSingleObject(process, 30_000);
+                    let _ = CloseHandle(process);
+                    result == WAIT_OBJECT_0
+                }
+                Err(e) => e.code() == ERROR_INVALID_PARAMETER.to_hresult(), // already gone
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        // The parent closes the pipe after flushing preferences and saved playback.
+        use std::io::Read;
+        std::io::stdin().read(&mut [0]).is_ok()
+    }
+}

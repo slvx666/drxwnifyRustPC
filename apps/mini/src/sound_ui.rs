@@ -8,6 +8,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 pub fn fill(ui: &MainWindow, app: &App) {
     let s = app.sound_settings();
+    let devices = app.output_devices();
     let g = ui.global::<SoundUi>();
     g.set_data(SoundData {
         normalize: s.normalize,
@@ -20,7 +21,17 @@ pub fn fill(ui: &MainWindow, app: &App) {
         gains: ModelRc::new(VecModel::from(s.gains.to_vec())),
         eq_name: preset_name(&s.gains).into(),
         other: s.other_profile.unwrap_or_default().into(),
+        cable_gain: s.cable_gain_db,
+        cable_drive: s.cable_drive,
+        cable_eq_on: s.cable_eq_on,
+        cable_gains: ModelRc::new(VecModel::from(s.cable_gains.to_vec())),
+        cable_sel: devices
+            .iter()
+            .position(|(id, _)| *id == s.cable_device)
+            .map_or(-1, |i| i as i32),
     });
+    let names: Vec<SharedString> = devices.iter().map(|(_, n)| n.as_str().into()).collect();
+    g.set_cable_devices(ModelRc::new(VecModel::from(names)));
     let presets: Vec<SharedString> = PRESETS.iter().map(|(n, _)| (*n).into()).collect();
     g.set_presets(ModelRc::new(VecModel::from(presets)));
     let labels: Vec<SharedString> = LABELS.iter().map(|l| (*l).into()).collect();
@@ -46,6 +57,8 @@ pub fn wire(ui: &MainWindow, app: &App) {
         g.on_set_bool(move |key, on| {
             if key == "eq" {
                 app.set_eq_on(on);
+            } else if key == "cableEq" {
+                app.set_sound_bool("cableEqOn", on);
             } else {
                 app.set_sound_bool(&key, on);
             }
@@ -71,6 +84,30 @@ pub fn wire(ui: &MainWindow, app: &App) {
                 *x = v;
             }
             app.set_eq_gains(gains);
+            if let Some(ui) = ui_w.upgrade() {
+                fill(&ui, &app);
+            }
+        });
+    }
+    {
+        let (app, ui_w) = (app.clone(), ui.as_weak());
+        g.on_set_cable_device(move |i| {
+            let list = app.output_devices();
+            let id = usize::try_from(i).ok().and_then(|i| list.get(i)).map(|(id, _)| id.clone());
+            app.set_cable_device(id.as_deref());
+            if let Some(ui) = ui_w.upgrade() {
+                fill(&ui, &app);
+            }
+        });
+    }
+    {
+        let (app, ui_w) = (app.clone(), ui.as_weak());
+        g.on_set_cable_gain(move |i, v| {
+            let mut gains = app.sound_settings().cable_gains;
+            if let Some(x) = gains.get_mut(i as usize) {
+                *x = v;
+            }
+            app.set_cable_gains(gains);
             if let Some(ui) = ui_w.upgrade() {
                 fill(&ui, &app);
             }

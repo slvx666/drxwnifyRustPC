@@ -111,6 +111,10 @@ impl AudioProvider for VkProvider {
         }))
     }
 
+    fn invalidate(&self, track_id: &str) {
+        self.urls.lock().expect("urls").remove(track_id);
+    }
+
     async fn stream(
         &self,
         _q: &AudioQuery,

@@ -267,6 +267,28 @@ fn two_row(r: &Value) -> Option<YtItem> {
     })
 }
 
+pub(super) fn search_songs(v: &Value) -> Option<Vec<YtItem>> {
+    let sections = v.pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .or_else(|| v.pointer("/contents/sectionListRenderer/contents"))?
+        .as_array()?;
+    Some(
+        sections
+            .iter()
+            .filter_map(|s| s.pointer("/musicShelfRenderer/contents")?.as_array())
+            .flatten()
+            .filter_map(|row| row.get("musicResponsiveListItemRenderer"))
+            .filter(|r| {
+                r.get("musicItemRendererDisplayPolicy")
+                    .and_then(Value::as_str)
+                    != Some("MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT")
+            })
+            .filter_map(list_item)
+            .filter(|i| i.kind == YtKind::Song && !i.title.trim().is_empty() && !i.id.is_empty())
+            .take(30)
+            .collect(),
+    )
+}
+
 /// A row (song, video, or sometimes an album/artist in a list) — `musicResponsiveListItemRenderer`.
 fn list_item(r: &Value) -> Option<YtItem> {
     let cols = r
@@ -646,6 +668,35 @@ mod tests {
             (pl.kind, pl.id.as_str(), pl.thumbnail.as_deref()),
             (YtKind::Playlist, "VLRDCLAK5uy", Some("b"))
         );
+    }
+
+    #[test]
+    fn search_keeps_song_id_and_badges_and_skips_unavailable_rows() {
+        let row = json!({
+            "playlistItemData":{"videoId":"abcdefghijk"},
+            "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"}]}}}],
+            "badges":[{"musicInlineBadgeRenderer":{"icon":{"iconType":"MUSIC_EXPLICIT_BADGE"}}}]
+        });
+        let mut blocked = row.clone();
+        blocked["musicItemRendererDisplayPolicy"] =
+            json!("MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT");
+        let shelf = json!({"musicShelfRenderer":{"contents":[
+            {"musicResponsiveListItemRenderer":blocked},
+            {"musicResponsiveListItemRenderer":row}
+        ]}});
+        let v = json!({"contents":{"tabbedSearchResultsRenderer":{"tabs":[
+            {"tabRenderer":{"content":{"sectionListRenderer":{"contents":[shelf]}}}}
+        ]}}});
+        assert!(search_songs(&json!({"error":"bad response"})).is_none());
+        assert!(
+            search_songs(&json!({"contents":{"sectionListRenderer":{"contents":[]}}}))
+                .unwrap()
+                .is_empty()
+        );
+        let songs = search_songs(&v).unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id, "abcdefghijk");
+        assert!(songs[0].explicit);
     }
 
     #[test]

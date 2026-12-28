@@ -9,6 +9,7 @@ pub const CONTENT_LANGUAGE_KEY: &str = "contentLanguage";
 pub const CONTENT_COUNTRY_KEY: &str = "contentCountry";
 pub const HIDE_EXPLICIT_KEY: &str = "hideExplicit";
 pub const HIDE_VIDEO_KEY: &str = "hideVideoSongs";
+pub const PICK_MODE_KEY: &str = "sourcePickMode";
 pub const SOURCE_ORDER_KEY: &str = "audioSourceOrder";
 /// The phone's SYSTEM_DEFAULT.
 pub const SYSTEM_DEFAULT: &str = "SYSTEM_DEFAULT";
@@ -35,10 +36,12 @@ pub const COUNTRIES: [(&str, &str); 7] = [
 ];
 
 /// Audio sources this PC has (AudioProviderId name, switch key, label), in the phone's default order.
-pub const SOURCES: [(&str, &str, &str); 3] = [
+pub const SOURCES: [(&str, &str, &str); 5] = [
     ("SOUNDCLOUD", "audioSourceSoundCloud", "SoundCloud"),
     ("YOUTUBE", "audioSourceYouTube", "YouTube"),
     ("VK", "audioSourceVk", "ВКонтакте"),
+    ("BANDCAMP", "audioSourceBandcamp", "Bandcamp"),
+    ("AUDIUS", "audioSourceAudius", "Audius"),
 ];
 
 impl App {
@@ -47,6 +50,20 @@ impl App {
         let low = self.pref_string(AUDIO_QUALITY_KEY).as_deref() == Some("LOW");
         drx_resolver::providers::youtube::LOW_QUALITY
             .store(low, std::sync::atomic::Ordering::Relaxed);
+        if self.edition().edition == crate::Edition::Mini {
+            use drx_resolver::parallel::PickMode;
+            let mode = match self.pref_string(PICK_MODE_KEY).as_deref() {
+                _ if low => PickMode::Speed,
+                Some("SPEED") => PickMode::Speed,
+                Some("QUALITY") => PickMode::Quality,
+                _ => PickMode::Auto,
+            };
+            self.inner.playback.set_pick_mode(mode, low);
+        }
+        if self.edition().edition == crate::Edition::Mini {
+            drx_resolver::providers::youtube::set_content_locale("ru", "US");
+            return;
+        }
         let (sys_hl, sys_gl) = system.unwrap_or_else(|| ("ru".into(), "RU".into()));
         let hl = self
             .pref_string(CONTENT_LANGUAGE_KEY)
@@ -60,23 +77,31 @@ impl App {
     }
 
     pub fn hide_explicit(&self) -> bool {
-        self.pref_bool(HIDE_EXPLICIT_KEY).unwrap_or(false)
+        self.edition().edition != crate::Edition::Mini && self.pref_bool(HIDE_EXPLICIT_KEY).unwrap_or(false)
     }
 
     pub fn hide_video(&self) -> bool {
-        self.pref_bool(HIDE_VIDEO_KEY).unwrap_or(false)
+        self.edition().edition != crate::Edition::Mini && self.pref_bool(HIDE_VIDEO_KEY).unwrap_or(false)
     }
 
-    /// The audio sources in order: (id, label, on). Unknown names in the phone's list (Bandcamp, Soulseek…) are
+    /// The audio sources in order: (id, label, on). Unknown names in the phone's list are
     /// kept in the setting but not shown.
     pub fn source_order(&self) -> Vec<(&'static str, &'static str, bool)> {
         let saved = self.pref_string(SOURCE_ORDER_KEY).unwrap_or_default();
-        let mut ids: Vec<&'static str> = saved
+        let sources = if self.edition().edition == crate::Edition::Mini {
+            &SOURCES[..]
+        } else {
+            &SOURCES[..3]
+        };
+        let mut ids = Vec::with_capacity(sources.len());
+        for id in saved
             .split(',')
-            .filter_map(|n| SOURCES.iter().find(|s| s.0 == n.trim()).map(|s| s.0))
-            .collect();
-        for s in SOURCES {
-            if !ids.contains(&s.0) {
+            .map(str::trim)
+            .chain(sources.iter().map(|s| s.0))
+        {
+            if let Some(s) = sources.iter().find(|s| s.0 == id)
+                && !ids.contains(&s.0)
+            {
                 ids.push(s.0);
             }
         }

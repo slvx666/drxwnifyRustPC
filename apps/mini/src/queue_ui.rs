@@ -57,7 +57,7 @@ pub fn refresh(ui: &MainWindow, app: &App) {
     if !ui.get_queue_open() {
         return;
     }
-    let (tracks, cur) = app.queue();
+    let (tracks, cur, more) = app.queue_panel(MAX_ROWS);
     match tracks.get(cur) {
         Some(t) => {
             ui.set_queue_now(row(app, t, cur));
@@ -66,10 +66,8 @@ pub fn refresh(ui: &MainWindow, app: &App) {
         None => ui.set_queue_has_now(false),
     }
     let shown: Vec<drx_catalog::model::Track> = tracks
-        .iter()
+        .into_iter()
         .skip(cur + 1)
-        .take(MAX_ROWS)
-        .cloned()
         .collect();
     let next: Vec<SongItem> = shown
         .iter()
@@ -77,7 +75,7 @@ pub fn refresh(ui: &MainWindow, app: &App) {
         .map(|(i, t)| row(app, t, cur + 1 + i))
         .collect();
     SHOWN.with(|s| *s.borrow_mut() = shown);
-    let more = tracks.len().saturating_sub(cur + 1 + MAX_ROWS);
+
     ui.set_queue_items(ModelRc::new(VecModel::from(next)));
     ui.set_queue_more(more as i32);
 }
@@ -110,7 +108,7 @@ pub fn refresh_covers(ui: &MainWindow, app: &App) {
     });
     let mut now = ui.get_queue_now();
     if ui.get_queue_has_now() && !now.has_cover {
-        let (tracks, cur) = app.queue();
+        let (tracks, cur, _) = app.queue_panel(0);
         if let Some(t) = tracks.get(cur) {
             let fresh = row(app, t, cur);
             if fresh.has_cover {
@@ -124,7 +122,7 @@ pub fn refresh_covers(ui: &MainWindow, app: &App) {
 
 pub fn wire(ui: &MainWindow, app: &App) {
     let abs = |app: &App, i: i32| -> Option<usize> {
-        let (_, cur) = app.queue();
+        let (cur, _) = app.queue_position();
         usize::try_from(i).ok().map(|i| cur + 1 + i)
     };
     {
@@ -138,6 +136,7 @@ pub fn wire(ui: &MainWindow, app: &App) {
     {
         let app2 = app.clone();
         ui.on_queue_play(move |i| {
+            if i == -1 { app2.toggle_play(); return; }
             if let Some(i) = abs(&app2, i) {
                 app2.queue_play(i);
             }

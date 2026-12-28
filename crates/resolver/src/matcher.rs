@@ -540,8 +540,18 @@ pub fn select_best(
         .filter(|c| artist_matches(&c.title, &c.artist, &tokens))
         .filter(|c| off(c).unwrap_or(0) <= DURATION_TOLERANCE_WIDE_S)
         .collect();
+    // A title/artist match alone can score 0.84 and win the provider race
+    // immediately even for a cut missing half a minute. Keep it as a fallback.
+    let ranked = |c: &Candidate| {
+        let raw = score(c);
+        if off(c).is_some_and(|gap| gap > 15) {
+            raw.min(0.65)
+        } else {
+            raw
+        }
+    };
     let adjusted = |c: &Candidate| {
-        score(c) - variant_penalty(title, &c.title) - if c.is_video { VIDEO_PENALTY } else { 0.0 }
+        ranked(c) - variant_penalty(title, &c.title) - if c.is_video { VIDEO_PENALTY } else { 0.0 }
     };
     let chosen = pool.into_iter().min_by(|a, b| {
         adjusted(b)
@@ -552,7 +562,7 @@ pub fn select_best(
     if off(chosen).is_some_and(|o| o > DURATION_TOLERANCE_WIDE_S) {
         return None;
     }
-    let s = score(chosen);
+    let s = ranked(chosen);
     (s >= MIN_MATCH_THRESHOLD).then(|| Matched {
         id: chosen.id.clone(),
         score: s,
@@ -583,6 +593,16 @@ mod tests {
     }
     fn sel(title: &str, artist: &str, dur: i64, c: &[Candidate]) -> Option<String> {
         select_best(title, artist, artist, dur * 1000, c).map(|m| m.id)
+    }
+
+    #[test]
+    fn shorter_cut_stays_available_but_does_not_win_immediately() {
+        let cut = cand("cut", "Kids", "MGMT", 302);
+        let full = cand("full", "Kids", "MGMT", 331);
+        let pick = |items: &[Candidate]| select_best("Kids", "MGMT", "MGMT", 331_306, items).unwrap();
+        assert!(pick(std::slice::from_ref(&cut)).score < crate::parallel::AUTO_INSTANT_MATCH);
+        assert!(pick(std::slice::from_ref(&full)).score >= crate::parallel::AUTO_INSTANT_MATCH);
+        assert_eq!(pick(&[cut, full]).id, "full");
     }
 
     #[test]

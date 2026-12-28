@@ -7,6 +7,7 @@
 //!   words, be within 3 s and never count as a sure match (confidence ≤ 0.85).
 //! - Stream preference: HLS AAC (aac_160k before 96k), progressive MP3, HLS MP3, HLS Opus. Encrypted HLS is DRM.
 
+use super::SearchSong;
 use crate::matcher::{self, Candidate};
 use crate::provider::{
     AudioProvider, AudioQuery, AudioStream, ProviderError, ProviderId, ProviderMatch, ranked,
@@ -45,6 +46,31 @@ struct ScTrack {
     artist: String,
     duration_ms: u64,
     json: Value,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn search_song(t: ScTrack) -> Option<SearchSong> {
+    if !has_open_transcoding(&t) || t.title.trim().is_empty() || !valid_id(&t.id) {
+        return None;
+    }
+    Some(SearchSong {
+        id: t.id,
+        title: t.title,
+        artist: t.artist,
+        duration_ms: t.duration_ms,
+        artwork: t
+            .json
+            .get("artwork_url")
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("https://"))
+            .map(str::to_owned),
+        explicit: ["/publisher_metadata/explicit", "/explicit"]
+            .iter()
+            .any(|key| t.json.pointer(key).and_then(Value::as_bool) == Some(true)),
+    })
 }
 
 fn parse_track(o: &Value) -> Option<ScTrack> {
@@ -103,15 +129,32 @@ fn transcodings(o: &Value) -> &[Value] {
         .unwrap_or(&[])
 }
 
+// Use the very same format check for display and playback. In particular a
+// preview, encrypted stream or unsupported format is not a playable search hit.
+fn stream_priority(t: &Value) -> Option<(u8, u8)> {
+    if t.get("snipped").and_then(Value::as_bool) == Some(true)
+        || t["url"].as_str().is_none_or(|s| !s.starts_with("https://"))
+    {
+        return None;
+    }
+    let f = t.get("format")?;
+    let protocol = f["protocol"].as_str()?;
+    let mime = f["mime_type"].as_str()?.split(';').next()?.trim();
+    let rank = match (protocol, mime) {
+        ("hls", "audio/mp4") => 0,
+        ("progressive", "audio/mpeg") => 1,
+        ("hls", "audio/mpeg") => 2,
+        ("hls", "audio/ogg") => 3,
+        _ => return None,
+    };
+    let low = t["preset"].as_str().is_some_and(|s| s.contains("96"));
+    Some((rank, low as u8))
+}
+
 fn has_open_transcoding(t: &ScTrack) -> bool {
-    transcodings(&t.json).iter().any(|x| {
-        let p = x
-            .get("format")
-            .and_then(|f| f.get("protocol"))
-            .and_then(Value::as_str);
-        !x.get("snipped").and_then(Value::as_bool).unwrap_or(false)
-            && matches!(p, Some("progressive") | Some("hls"))
-    })
+    transcodings(&t.json)
+        .iter()
+        .any(|x| stream_priority(x).is_some())
 }
 
 fn norm_name(s: &str) -> String {
@@ -167,7 +210,6 @@ fn names_artist(q: &AudioQuery, c: &Candidate) -> bool {
 pub struct SoundCloud {
     http: Http,
     client_id: tokio::sync::Mutex<Option<String>>,
-    tracks: Mutex<HashMap<String, Value>>,
     streams: Mutex<HashMap<String, (AudioStream, Instant)>>,
 }
 
@@ -176,7 +218,6 @@ impl SoundCloud {
         Self {
             http,
             client_id: tokio::sync::Mutex::new(None),
-            tracks: Mutex::default(),
             streams: Mutex::default(),
         }
     }
@@ -238,6 +279,34 @@ impl SoundCloud {
         Err(ProviderError("SoundCloud refused the client id".into()))
     }
 
+    pub async fn search_songs(&self, text: &str) -> Result<Vec<SearchSong>, ProviderError> {
+        Ok(self
+            .search_tracks(text)
+            .await?
+            .into_iter()
+            .filter_map(search_song)
+            .collect())
+    }
+
+    async fn track(&self, id: &str) -> Result<Option<ScTrack>, ProviderError> {
+        if !valid_id(id) {
+            return Ok(None);
+        }
+        let json = self
+            .api(&format!("https://api-v2.soundcloud.com/tracks/{id}"))
+            .await?;
+        Ok(parse_track(&json).filter(|t| t.id == id))
+    }
+
+    pub async fn song(&self, id: &str) -> Result<Option<SearchSong>, ProviderError> {
+        Ok(self.track(id).await?.and_then(search_song))
+    }
+
+    fn remember_stream(&self, id: String, stream: AudioStream) {
+        let mut streams = self.streams.lock().expect("streams");
+        super::cache_stream(&mut streams, id, stream, STREAM_TTL);
+    }
+
     async fn search_tracks(&self, text: &str) -> Result<Vec<ScTrack>, ProviderError> {
         let q: String = url_encode(text);
         let v = self
@@ -247,9 +316,9 @@ impl SoundCloud {
             .await?;
         Ok(v.get("collection")
             .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+            .ok_or_else(|| ProviderError("SoundCloud: missing search collection".into()))?
             .iter()
+            .take(25)
             .filter_map(parse_track)
             .collect())
     }
@@ -296,28 +365,8 @@ impl SoundCloud {
             .filter(|s| !s.is_empty());
         let mut options: Vec<(u8, u8, &Value)> = transcodings(track)
             .iter()
-            .filter(|t| !t.get("snipped").and_then(Value::as_bool).unwrap_or(false))
             .filter_map(|t| {
-                let f = t.get("format")?;
-                let protocol = f.get("protocol").and_then(Value::as_str)?;
-                let mime = f
-                    .get("mime_type")
-                    .and_then(Value::as_str)?
-                    .split(';')
-                    .next()?
-                    .trim();
-                let rank = match (protocol, mime) {
-                    ("hls", "audio/mp4") => 0,
-                    ("progressive", "audio/mpeg") => 1,
-                    ("hls", "audio/mpeg") => 2,
-                    ("hls", "audio/ogg") => 3,
-                    _ => return None,
-                };
-                let low = t
-                    .get("preset")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .contains("96") as u8;
+                let (rank, low) = stream_priority(t)?;
                 Some((rank, low, t))
             })
             .collect();
@@ -392,18 +441,11 @@ impl AudioProvider for SoundCloud {
             let Some(t) = tracks.iter().find(|t| t.id == m.id) else {
                 continue;
             };
-            self.tracks
-                .lock()
-                .expect("tracks")
-                .insert(t.id.clone(), t.json.clone());
             // Label releases are often DRM-only: only a real, unencrypted stream counts as found.
             let Some(s) = self.resolve_stream(&t.json).await else {
                 continue;
             };
-            self.streams
-                .lock()
-                .expect("streams")
-                .insert(t.id.clone(), (s, Instant::now()));
+            self.remember_stream(t.id.clone(), s);
             return Ok(Some(ProviderMatch {
                 provider: ProviderId::Soundcloud,
                 track_id: t.id.clone(),
@@ -417,6 +459,10 @@ impl AudioProvider for SoundCloud {
         Ok(None)
     }
 
+    fn invalidate(&self, track_id: &str) {
+        self.streams.lock().expect("streams").remove(track_id);
+    }
+
     async fn stream(
         &self,
         _q: &AudioQuery,
@@ -427,28 +473,14 @@ impl AudioProvider for SoundCloud {
         {
             return Ok(Some(s.clone()));
         }
-        let json = self
-            .tracks
-            .lock()
-            .expect("tracks")
-            .get(&m.track_id)
-            .cloned();
-        let json = match json {
-            Some(j) => j,
-            None => {
-                self.api(&format!(
-                    "https://api-v2.soundcloud.com/tracks/{}",
-                    m.track_id
-                ))
-                .await?
-            }
+        // A fresh lookup also refreshes SoundCloud's short-lived track authorization.
+        // Never keep entire provider JSONs alive for the lifetime of the app.
+        let Some(t) = self.track(&m.track_id).await? else {
+            return Ok(None);
         };
-        let s = self.resolve_stream(&json).await;
+        let s = self.resolve_stream(&t.json).await;
         if let Some(s) = &s {
-            self.streams
-                .lock()
-                .expect("streams")
-                .insert(m.track_id.clone(), (s.clone(), Instant::now()));
+            self.remember_stream(m.track_id.clone(), s.clone());
         }
         Ok(s)
     }
@@ -464,6 +496,22 @@ mod tests {
         assert!(is_edit_of("Timeless", "Timeless (Elias Version)"));
         assert!(!is_edit_of("Song", "Song (Album Version)"));
         assert!(!is_edit_of("Song (Extended Mix)", "Song (Extended Mix)"));
+    }
+
+    #[test]
+    fn direct_search_requires_open_audio_and_preserves_explicit() {
+        let mut v = serde_json::json!({"id":123,"title":"Song","publisher_metadata":{"explicit":true},
+            "media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/1","snipped":true,"format":{"protocol":"hls","mime_type":"audio/mpeg"}}]}});
+        assert!(parse_track(&v).and_then(search_song).is_none());
+        v["media"]["transcodings"][0]["snipped"] = Value::Bool(false);
+        let song = parse_track(&v).and_then(search_song).unwrap();
+        assert_eq!(song.id, "123");
+        assert!(song.explicit);
+        v["media"]["transcodings"][0]["format"]["mime_type"] =
+            Value::String("audio/unsupported".into());
+        assert!(parse_track(&v).and_then(search_song).is_none());
+        assert!(!valid_id("../123"));
+        assert!(!valid_id(""));
     }
 
     #[test]

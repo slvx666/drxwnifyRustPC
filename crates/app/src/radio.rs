@@ -5,6 +5,8 @@
 //! than ten songs from similar artists the artist's own popular songs and the rest of the album are used
 //! (`SpotifyQueue.buildFallbackQueue`).
 
+#[path = "personal.rs"]
+mod personal;
 use crate::playback::Playable;
 use crate::songs::{catalog_id_of, is_spotify_id, song_id_of};
 use crate::{App, AppError, AppResult};
@@ -365,12 +367,9 @@ impl App {
                     (n.track.clone(), n.index, n.repeat)
                 };
                 let Some(track) = track else { continue };
-                let (len, _) = {
-                    let (q, i) = app.queue();
-                    (q.len(), i)
-                };
+                let (_, len) = app.queue_position();
                 let last = index.is_some_and(|i| i + 1 >= len);
-                if !last
+                if *app.inner.playback.personal.borrow() % 2 == 1 || !last
                     || repeat != crate::playback::Repeat::Off
                     || done_for.as_deref() == Some(track.id.as_str())
                 {
@@ -385,7 +384,9 @@ impl App {
                     continue;
                 }
                 done_for = Some(track.id.clone());
+                let generation = *app.inner.playback.personal.borrow();
                 if let Ok(more) = app.radio_tracks(&track).await {
+                    if generation != *app.inner.playback.personal.borrow() { continue; }
                     let fresh: Vec<Playable> = more
                         .into_iter()
                         .filter(|t| t.id != track.id)

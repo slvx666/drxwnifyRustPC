@@ -160,6 +160,8 @@ fn soft_limit(s: f64) -> f64 {
 pub struct Equalizer {
     filters: Vec<Biquad>,
     preamp: f64,
+    /// Soft limiter after the filters (on for the main output; the cable runs without it).
+    limit: bool,
 }
 
 impl Equalizer {
@@ -175,7 +177,14 @@ impl Equalizer {
         Self {
             filters,
             preamp: 10f64.powf(profile.preamp_db / 20.0),
+            limit: true,
         }
+    }
+
+    /// Without the soft limiter: the output is not bent below full scale.
+    pub fn unlimited(mut self) -> Self {
+        self.limit = false;
+        self
     }
 
     /// Processes interleaved stereo in place.
@@ -189,7 +198,8 @@ impl Equalizer {
                 for b in self.filters.iter_mut() {
                     x = b.run(ch, x);
                 }
-                *s = soft_limit(x * self.preamp) as f32;
+                let y = x * self.preamp;
+                *s = if self.limit { soft_limit(y) } else { y } as f32;
             }
         }
     }

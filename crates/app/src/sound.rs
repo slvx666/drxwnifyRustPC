@@ -17,6 +17,12 @@ pub const CROSSFADE_LEN_KEY: &str = "crossfadeDurationFloat";
 pub const CROSSFADE_ALBUM_KEY: &str = "crossfadeGapless";
 pub const BALANCE_KEY: &str = "stereoBalance";
 pub const SKIP_SILENCE_KEY: &str = "skipSilence";
+/// The second output (virtual cable): device id (empty = off), loudness dB, distortion 0..1, own equaliser.
+pub const CABLE_DEVICE_KEY: &str = "cableDevice";
+pub const CABLE_GAIN_KEY: &str = "cableGainDb";
+pub const CABLE_DRIVE_KEY: &str = "cableDrive";
+pub const CABLE_EQ_KEY: &str = "cableEqOn";
+pub const CABLE_GAINS_KEY: &str = "cableEqGains";
 
 const EQ_FILE: &str = "nanosonic_eq_profiles";
 const EQ_PROFILES: &str = "eq_profiles";
@@ -225,6 +231,11 @@ pub struct SoundSettings {
     pub gains: [f32; 10],
     /// An imported (AutoEq) profile is the active one: its name; the bands then belong to it.
     pub other_profile: Option<String>,
+    pub cable_device: String,
+    pub cable_gain_db: f32,
+    pub cable_drive: f32,
+    pub cable_eq_on: bool,
+    pub cable_gains: [f32; 10],
 }
 
 impl App {
@@ -277,7 +288,51 @@ impl App {
             other_profile: active_p
                 .filter(|p| p.id != GRAPHIC_ID)
                 .map(|p| p.name.clone()),
+            cable_device: self.pref_string(CABLE_DEVICE_KEY).unwrap_or_default(),
+            cable_gain_db: self
+                .pref_f32(CABLE_GAIN_KEY)
+                .unwrap_or(0.0)
+                .clamp(-24.0, 40.0),
+            cable_drive: self.pref_f32(CABLE_DRIVE_KEY).unwrap_or(0.0).clamp(0.0, 1.0),
+            cable_eq_on: self.pref_bool(CABLE_EQ_KEY).unwrap_or(false),
+            cable_gains: self.cable_gains(),
         }
+    }
+
+    fn cable_gains(&self) -> [f32; 10] {
+        let mut g = [0.0; 10];
+        if let Some(s) = self.pref_string(CABLE_GAINS_KEY) {
+            for (x, v) in g.iter_mut().zip(s.split(',')) {
+                *x = v.trim().parse().unwrap_or(0.0);
+            }
+        }
+        g.map(|x: f32| x.clamp(-MAX_DB, MAX_DB))
+    }
+
+    /// The cable's graphic equaliser (same 10 bands as the main one), switched on.
+    pub fn set_cable_gains(&self, gains: [f32; 10]) {
+        let gains = gains
+            .map(|g| (g * 2.0).round() / 2.0)
+            .map(|g| g.clamp(-MAX_DB, MAX_DB));
+        let s = gains
+            .iter()
+            .map(|g| g.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let _ = self.set_pref(CABLE_GAINS_KEY, PrefValue::String(s));
+        let _ = self.set_pref(CABLE_EQ_KEY, PrefValue::Bool(true));
+        self.apply_sound();
+    }
+
+    /// The cable output's device (None = no second output).
+    pub fn set_cable_device(&self, id: Option<&str>) {
+        let _ = self.set_pref(CABLE_DEVICE_KEY, PrefValue::String(id.unwrap_or("").into()));
+        self.apply_sound();
+    }
+
+    /// Output devices as (id, name) for the cable picker.
+    pub fn output_devices(&self) -> Vec<(String, String)> {
+        drx_audio::output::list_output_devices()
     }
 
     /// Hands every sound setting to the player.
@@ -296,6 +351,14 @@ impl App {
             .and_then(|a| list.into_iter().find(|p| p.id == a))
             .map(|p| p.to_engine());
         pb.set_effects(eq, s.balance);
+        pb.set_cable(crate::playback::CableCfg {
+            device: (!s.cable_device.is_empty()).then(|| s.cable_device.clone()),
+            eq: s
+                .cable_eq_on
+                .then(|| graphic_profile(&s.cable_gains, "cable").to_engine()),
+            drive: s.cable_drive,
+            gain_db: s.cable_gain_db,
+        });
     }
 
     /// «Темп и тон» (the phone's player menu): tempo 0.25–2× by 0.05, pitch −12…+12 semitones; for this session, as

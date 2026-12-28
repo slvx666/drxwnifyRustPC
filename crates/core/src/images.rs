@@ -25,7 +25,9 @@ struct Lru {
 impl Lru {
     fn get(&mut self, k: &(String, u32)) -> Option<Arc<Pixels>> {
         let v = self.map.get(k)?.clone();
-        if let Some(pos) = self.order.iter().position(|x| x == k) {
+        if self.order.back() != Some(k)
+            && let Some(pos) = self.order.iter().rposition(|x| x == k)
+        {
             let key = self.order.remove(pos).expect("position is valid");
             self.order.push_back(key);
         }
@@ -49,12 +51,34 @@ impl Lru {
     }
 }
 
+type Pending = Mutex<HashSet<(String, u32)>>;
+
+struct Reservation<'a> {
+    pending: &'a Pending,
+    key: (String, u32),
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().expect("pending");
+        pending.remove(&self.key);
+        // Release burst capacity when scrolling stops, keeping space for normal batches.
+        if pending.is_empty() && pending.capacity() > 512 {
+            pending.shrink_to(64);
+        }
+    }
+}
+
+type FileLock = tokio::sync::Mutex<()>;
+
 #[derive(Clone)]
 pub struct Images {
     http: Http,
     dir: PathBuf,
     lru: Arc<Mutex<Lru>>,
-    pending: Arc<Mutex<HashSet<(String, u32)>>>,
+    pending: Arc<Pending>,
+    // Different display sizes can resolve to the same disk file.
+    files: Arc<Mutex<HashMap<PathBuf, std::sync::Weak<FileLock>>>>,
     /// At most a few downloads/decodes at once: a decode of a 640 px cover briefly needs ~2 MB.
     gate: Arc<tokio::sync::Semaphore>,
 }
@@ -228,6 +252,7 @@ impl Images {
                 limit: memory_limit,
             })),
             pending: Arc::default(),
+            files: Arc::default(),
             gate: Arc::new(tokio::sync::Semaphore::new(3)),
         }
     }
@@ -243,7 +268,7 @@ impl Images {
         let key = (url.to_string(), size);
         let p = lru.map.remove(&key)?;
         lru.bytes -= p.rgba.len();
-        if let Some(pos) = lru.order.iter().position(|x| *x == key) {
+        if let Some(pos) = lru.order.iter().rposition(|x| *x == key) {
             lru.order.remove(pos);
         }
         Some(p)
@@ -252,53 +277,89 @@ impl Images {
     /// Loads (disk cache or network), decodes and resizes. Returns None for broken images.
     pub async fn load(&self, url: &str, size: u32) -> Option<Arc<Pixels>> {
         let key = (url.to_string(), size);
-        if let Some(p) = self.cached(url, size) {
-            return Some(p);
-        }
-        if !self.pending.lock().expect("pending").insert(key.clone()) {
-            return None; // already loading
-        }
-        let result = match self.gate.acquire().await {
-            Ok(_permit) => self.load_inner(url, size).await,
-            Err(_) => None,
+        let reservation = {
+            let mut pending = self.pending.lock().expect("pending");
+            if let Some(p) = self.lru.lock().expect("lru").get(&key) {
+                return Some(p);
+            }
+            if !pending.insert(key.clone()) {
+                return None;
+            }
+            Reservation {
+                pending: &self.pending,
+                key,
+            }
         };
-        self.pending.lock().expect("pending").remove(&key);
-        let p = Arc::new(result?);
-        self.lru.lock().expect("lru").put(key, p.clone());
+        let permit = self.gate.clone().acquire_owned().await.ok()?;
+        let p = Arc::new(self.load_inner(url, size, permit).await?);
+        self.lru
+            .lock()
+            .expect("lru")
+            .put(reservation.key.clone(), p.clone());
         Some(p)
     }
 
-    async fn load_inner(&self, url: &str, size: u32) -> Option<Pixels> {
-        // A picture of the profile itself (custom playlist covers): read in place, not copied to the cache.
+    async fn load_inner(
+        &self,
+        url: &str,
+        size: u32,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Option<Pixels> {
         if let Some(path) = url.strip_prefix(LOCAL_PREFIX) {
             let bytes = tokio::fs::read(path).await.ok()?;
-            return tokio::task::spawn_blocking(move || decode_square(&bytes, size))
-                .await
-                .ok()?;
+            return decode_async(bytes, size, permit).await;
         }
         let real = normalize_url(url, size);
         let path = self.dir.join(file_name(&real));
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(b) => b,
-            Err(_) => {
-                let b = self
-                    .http
-                    .send(self.http.request(crate::http::Method::GET, &real))
-                    .await
-                    .ok()?
-                    .bytes()
-                    .await
-                    .ok()?
-                    .to_vec();
-                let _ = tokio::fs::create_dir_all(&self.dir).await;
-                let _ = tokio::fs::write(&path, &b).await;
-                b
-            }
+        let lock = {
+            let mut files = self.files.lock().expect("image files");
+            files.retain(|_, lock| lock.strong_count() > 0);
+            let slot = files.entry(path.clone()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(FileLock::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
         };
-        tokio::task::spawn_blocking(move || decode_square(&bytes, size))
+        let guard = lock.lock_owned().await;
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            drop(guard);
+            return decode_async(bytes, size, permit).await;
+        }
+        let bytes = self
+            .http
+            .send(self.http.request(crate::http::Method::GET, &real))
             .await
             .ok()?
+            .bytes()
+            .await
+            .ok()?;
+        let _ = tokio::fs::create_dir_all(&self.dir).await;
+        // Move the response into the blocking job. Keep the file locked through
+        // the write even if the caller cancels, then allow other sizes to read.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _ = std::fs::write(path, &bytes);
+            drop(guard);
+            decode_square(&bytes, size)
+        })
+        .await
+        .ok()?
     }
+}
+
+async fn decode_async(
+    bytes: Vec<u8>,
+    size: u32,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Option<Pixels> {
+    tokio::task::spawn_blocking(move || {
+        // Blocking jobs continue running after their awaiting task is cancelled.
+        let _permit = permit;
+        decode_square(&bytes, size)
+    })
+    .await
+    .ok()?
 }
 
 /// Decodes and center-crops to a square of `size` px.
@@ -306,17 +367,46 @@ pub fn decode_square(bytes: &[u8], size: u32) -> Option<Pixels> {
     let img = image::load_from_memory(bytes).ok()?;
     let (w, h) = (img.width(), img.height());
     let side = w.min(h);
-    let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
-    let resized = cropped.resize_exact(size, size, image::imageops::FilterType::CatmullRom);
+    let cropped = if w == h {
+        img
+    } else {
+        img.crop_imm((w - side) / 2, (h - side) / 2, side, side)
+    };
+    let resized = if side == size {
+        cropped
+    } else {
+        cropped.resize_exact(size, size, image::imageops::FilterType::CatmullRom)
+    };
     Some(Pixels {
         size,
-        rgba: resized.to_rgba8().into_raw(),
+        rgba: resized.into_rgba8().into_raw(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_reservation_allows_retry() {
+        let pending = Pending::default();
+        let key = ("cover".to_owned(), 64);
+        pending.lock().unwrap().insert(key.clone());
+        drop(Reservation {
+            pending: &pending,
+            key: key.clone(),
+        });
+        assert!(pending.lock().unwrap().insert(key));
+    }
+
+    #[test]
+    fn exact_size_preserves_transparent_pixels() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 0]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(decode_square(&png, 2).unwrap().rgba, [1, 2, 3, 0].repeat(4));
+    }
 
     #[test]
     fn largest_variants() {

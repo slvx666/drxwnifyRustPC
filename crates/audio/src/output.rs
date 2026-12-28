@@ -19,7 +19,79 @@ pub enum OutCmd {
     Suspend,
     /// Rebuild on the current default device.
     Rebuild,
+    /// The second output (a virtual cable): this device id, or None for no cable.
+    Cable(Option<String>),
     Stop,
+}
+
+/// Every output device as (id, name) for the cable picker.
+pub fn list_output_devices() -> Vec<(String, String)> {
+    let host = cpal::default_host();
+    let Ok(devs) = host.output_devices() else {
+        return Vec::new();
+    };
+    devs.filter_map(|d| {
+        let id = d.id().ok()?.to_string();
+        let name = d
+            .description()
+            .map(|x| x.name().to_string())
+            .unwrap_or_else(|_| id.clone());
+        Some((id, name))
+    })
+    .collect()
+}
+
+/// Opens the cable device and connects the mixer's tap to it. About 20 ms is buffered before sound starts; if the
+/// two devices drift apart the ring is trimmed back instead of growing latency.
+fn build_cable(mixer: &Arc<Mutex<Mixer>>, id: &str) -> Result<cpal::Stream, String> {
+    use std::str::FromStr;
+    let did = cpal::DeviceId::from_str(id).map_err(|e| e.to_string())?;
+    let device = cpal::default_host()
+        .device_by_id(&did)
+        .ok_or("cable device not found")?;
+    let config = cpal::StreamConfig {
+        channels: 2,
+        sample_rate: RATE,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(RATE as usize);
+    let mut primed = false;
+    let stream = device
+        .build_output_stream::<f32, _, _>(
+            config,
+            move |data: &mut [f32], _| {
+                const PRIME: usize = 1920; // 20 ms of stereo samples
+                const MAX_LEAD: usize = 9600; // 100 ms
+                let have = cons.slots();
+                if !primed {
+                    if have >= data.len() + PRIME {
+                        primed = true;
+                    } else {
+                        data.fill(0.0);
+                        return;
+                    }
+                }
+                if have < data.len() {
+                    primed = false;
+                    data.fill(0.0);
+                    return;
+                }
+                if have > data.len() + MAX_LEAD {
+                    let drop = (have - data.len() - PRIME) & !1;
+                    for _ in 0..drop {
+                        let _ = cons.pop();
+                    }
+                }
+                for s in data.iter_mut() {
+                    *s = cons.pop().unwrap_or(0.0);
+                }
+            },
+            |e| tracing::warn!("cable output error: {e}"),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    mixer.lock().expect("mixer").set_cable_tap(Some(prod));
+    Ok(stream)
 }
 
 #[derive(Clone)]
@@ -110,6 +182,18 @@ fn run(
         }
     };
     let mut running = false;
+    let mut cable_id: Option<String> = None;
+    let mut cable: Option<cpal::Stream> = None;
+    let open_cable = |cable_id: &Option<String>| -> Option<cpal::Stream> {
+        let id = cable_id.as_deref()?;
+        match build_cable(&mixer, id) {
+            Ok(s) => s.play().is_ok().then_some(s),
+            Err(e) => {
+                tracing::warn!("cable output: {e}");
+                None
+            }
+        }
+    };
     loop {
         // While playing, wake every 2 s to notice a new default device; while idle, just wait.
         let cmd = if running {
@@ -152,11 +236,26 @@ fn run(
                         running = s.play().is_ok();
                     }
                 }
+                if running && cable.is_none() {
+                    cable = open_cable(&cable_id);
+                }
             }
             OutCmd::Suspend => {
                 if running && let Some(s) = &stream {
                     let _ = s.pause();
                     running = false;
+                }
+                if cable.take().is_some() {
+                    mixer.lock().expect("mixer").set_cable_tap(None);
+                }
+            }
+            OutCmd::Cable(id) => {
+                if cable.take().is_some() || id.is_none() {
+                    mixer.lock().expect("mixer").set_cable_tap(None);
+                }
+                cable_id = id;
+                if running {
+                    cable = open_cable(&cable_id);
                 }
             }
             OutCmd::Rebuild => {
@@ -171,6 +270,10 @@ fn run(
                 }
                 if running && let Some(s) = &stream {
                     running = s.play().is_ok();
+                }
+                if running && cable_id.is_some() {
+                    drop(cable.take());
+                    cable = open_cable(&cable_id);
                 }
             }
             OutCmd::Stop => return,

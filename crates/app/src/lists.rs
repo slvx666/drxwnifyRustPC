@@ -287,9 +287,9 @@ impl Lists {
     }
 }
 
-const ARTISTS: &str = "(SELECT group_concat(a.name, ', ') FROM (SELECT ar.name FROM song_artist_map m JOIN artist ar ON ar.id = m.artistId WHERE m.songId = s.id ORDER BY m.position) a)";
+pub(crate) const ARTISTS: &str = "(SELECT group_concat(a.name, ', ') FROM (SELECT ar.name FROM song_artist_map m JOIN artist ar ON ar.id = m.artistId WHERE m.songId = s.id ORDER BY m.position) a)";
 
-const FIRST_ARTIST: &str =
+pub(crate) const FIRST_ARTIST: &str =
     "(SELECT m.artistId FROM song_artist_map m WHERE m.songId = s.id ORDER BY m.position LIMIT 1)";
 
 pub(crate) const SONG_COVER: &str = "coalesce(nullif(s.thumbnailUrl, ''), (SELECT nullif(al.thumbnailUrl, '') FROM album al WHERE al.id = s.albumId AND al.thumbnailUrl IS NOT NULL AND al.thumbnailUrl != '' LIMIT 1), (SELECT nullif(ar.thumbnailUrl, '') FROM song_artist_map sam JOIN artist ar ON ar.id = sam.artistId WHERE sam.songId = s.id AND ar.thumbnailUrl IS NOT NULL AND ar.thumbnailUrl != '' LIMIT 1), (SELECT nullif(ar2.thumbnailUrl, '') FROM song_artist_map sam JOIN artist ar ON ar.id = sam.artistId JOIN artist ar2 ON ar2.thumbnailUrl IS NOT NULL AND ar2.thumbnailUrl != '' AND (ar.name LIKE ar2.name || '%' OR ar2.name LIKE ar.name || '%') WHERE sam.songId = s.id LIMIT 1))";
@@ -297,18 +297,57 @@ pub(crate) const SONG_COVER: &str = "coalesce(nullif(s.thumbnailUrl, ''), (SELEC
 /// The liked songs, one row per song. The phone often keeps one song twice: as the YouTube video it played
 /// through and as its catalog row (`mfb:<Spotify id>`, older `spotify:<id>`). Rows are grouped by the Spotify track
 /// behind them (the id itself, or the video's `spotify_match`); the most recently liked row stays. Videos without a
-/// Spotify track and source tracks (VK, SoundCloud…) are their own songs.
-pub(crate) const LIKED_UNIQUE: &str = "(SELECT * FROM (SELECT s0.*, ROW_NUMBER() OVER (PARTITION BY
-     CASE WHEN s0.id LIKE 'mfb:%' AND length(s0.id) = 26
+/// Spotify track and independent source tracks are their own songs. Mini can
+/// additionally identify a VK original and a copy saved by the active user.
+const LIKE_ID: &str = "CASE WHEN s0.id LIKE 'mfb:%' AND length(s0.id) = 26
                AND instr(substr(s0.id, 5), ':') = 0 AND instr(substr(s0.id, 5), '_') = 0 THEN substr(s0.id, 5)
           WHEN s0.id LIKE 'spotify:%' AND length(s0.id) = 30 THEN substr(s0.id, 9)
           ELSE coalesce((SELECT m.spotifyId FROM spotify_match m WHERE m.youtubeId = s0.id
-               ORDER BY m.isManualOverride DESC, m.matchScore DESC LIMIT 1), s0.id) END
-     ORDER BY s0.likedDate DESC, s0.thumbnailUrl IS NULL) AS dup FROM song s0 WHERE s0.liked = 1) WHERE dup = 1)";
+               ORDER BY m.isManualOverride DESC, m.matchScore DESC LIMIT 1), s0.id) END";
 
-fn base(spec: &ListSpec) -> (String, Vec<String>) {
+/// Only Mini installs this temporary table, never an Android database migration.
+pub(crate) fn has_hidden_likes(c: &Connection) -> bool {
+    c.prepare_cached("SELECT EXISTS(SELECT 1 FROM temp.mini_hidden_likes)")
+        .and_then(|mut s| s.query_row([], |r| r.get::<_, bool>(0)))
+        .unwrap_or(false)
+}
+
+pub(crate) fn visible_heart(c: &Connection) -> &'static str {
+    if has_hidden_likes(c) {
+        "(s.liked = 1 AND s.id NOT IN (SELECT id FROM temp.mini_hidden_likes))"
+    } else {
+        "s.liked"
+    }
+}
+
+pub(crate) fn liked_unique(c: &Connection) -> String {
+    let visible = if has_hidden_likes(c) {
+        " AND s0.id NOT IN (SELECT id FROM temp.mini_hidden_likes)"
+    } else {
+        ""
+    };
+    let grouped = c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM temp.mini_vk_liked_groups)")
+        .and_then(|mut s| s.query_row([], |r| r.get::<_, bool>(0)))
+        .unwrap_or(false);
+    let (start, end) = if grouped {
+        (
+            "coalesce((SELECT track FROM temp.mini_vk_liked_groups g WHERE g.id=s0.id), ",
+            ")",
+        )
+    } else {
+        ("", "")
+    };
+    format!(
+        "(SELECT * FROM (SELECT s0.*, ROW_NUMBER() OVER (PARTITION BY {start}{LIKE_ID}{end}
+        ORDER BY s0.likedDate DESC, s0.thumbnailUrl IS NULL, s0.id) AS dup
+        FROM song s0 WHERE s0.liked = 1{visible}) WHERE dup = 1)"
+    )
+}
+
+fn base(c: &Connection, spec: &ListSpec) -> (String, Vec<String>) {
     match spec {
-        ListSpec::LikedSongs => (format!("FROM {LIKED_UNIQUE} s ORDER BY s.likedDate DESC"), vec![]),
+        ListSpec::LikedSongs => (format!("FROM {} s ORDER BY s.likedDate DESC",liked_unique(c)), vec![]),
         ListSpec::LibrarySongs => ("FROM song s WHERE s.inLibrary IS NOT NULL ORDER BY s.title COLLATE NOCASE".into(), vec![]),
         ListSpec::Playlist { id } => (
             "FROM playlist_song_map p JOIN song s ON s.id = p.songId WHERE p.playlistId = ?1 ORDER BY p.position".into(),
@@ -341,7 +380,7 @@ fn base(spec: &ListSpec) -> (String, Vec<String>) {
 }
 
 pub(crate) fn count(c: &mut Connection, spec: &ListSpec) -> drx_core::Result<usize> {
-    let (from, params) = base(spec);
+    let (from, params) = base(c, spec);
     let sql = format!("SELECT count(*) {from}");
     let n: i64 = c.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
         r.get(0)
@@ -350,7 +389,7 @@ pub(crate) fn count(c: &mut Connection, spec: &ListSpec) -> drx_core::Result<usi
 }
 
 pub(crate) fn total_seconds(c: &mut Connection, spec: &ListSpec) -> drx_core::Result<i64> {
-    let (from, params) = base(spec);
+    let (from, params) = base(c, spec);
     // ORDER BY inside `from` is harmless for a sum.
     let sql = format!("SELECT coalesce(sum(max(s.duration, 0)), 0) {from}");
     Ok(
@@ -365,10 +404,11 @@ pub(crate) fn rows(
     spec: &ListSpec,
     range: std::ops::Range<usize>,
 ) -> drx_core::Result<Vec<SongRow>> {
-    let (from, mut params) = base(spec);
+    let (from, mut params) = base(c, spec);
     let n = params.len();
+    let heart = visible_heart(c);
     let sql = format!(
-        "SELECT s.id, s.title, {ARTISTS}, s.albumName, s.duration, {SONG_COVER}, s.liked, {FIRST_ARTIST}, s.albumId {from} LIMIT ?{} OFFSET ?{}",
+        "SELECT s.id, s.title, {ARTISTS}, s.albumName, s.duration, {SONG_COVER}, {heart}, {FIRST_ARTIST}, s.albumId {from} LIMIT ?{} OFFSET ?{}",
         n + 1,
         n + 2
     );
@@ -396,37 +436,13 @@ pub(crate) fn rows(
 
 /// Liked songs liked before `cut` (Unix ms) and not played since (home «Давно не слушали»).
 pub(crate) fn forgotten(c: &mut Connection, cut: i64) -> drx_core::Result<Vec<SongRow>> {
+    let heart = visible_heart(c);
     let sql = format!(
-        "SELECT s.id, s.title, {ARTISTS}, s.albumName, s.duration, {SONG_COVER}, s.liked, {FIRST_ARTIST}, s.albumId          FROM song s WHERE s.liked = 1 AND s.likedDate > 0 AND s.likedDate < ?1          AND NOT EXISTS (SELECT 1 FROM event e WHERE e.songId = s.id AND e.timestamp > ?1) LIMIT 2000"
+        "SELECT s.id, s.title, {ARTISTS}, s.albumName, s.duration, {SONG_COVER}, {heart}, {FIRST_ARTIST}, s.albumId          FROM song s WHERE {heart} = 1 AND s.likedDate > 0 AND s.likedDate < ?1          AND NOT EXISTS (SELECT 1 FROM event e WHERE e.songId = s.id AND e.timestamp > ?1) LIMIT 2000"
     );
     let mut st = c.prepare_cached(&sql)?;
     let out = st
         .query_map([cut], |r| {
-            Ok(SongRow {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                artists: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                album: r.get(3)?,
-                duration_s: r.get(4)?,
-                thumbnail: r.get(5)?,
-                liked: r.get(6)?,
-                artist_id: r.get(7)?,
-                album_id: r.get(8)?,
-                plays: None,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(out)
-}
-
-/// Every song of the library (liked or added), liked first (the library search walks them).
-pub(crate) fn all_library_rows(c: &mut Connection) -> drx_core::Result<Vec<SongRow>> {
-    let sql = format!(
-        "SELECT s.id, s.title, {ARTISTS}, s.albumName, s.duration, {SONG_COVER}, s.liked, {FIRST_ARTIST}, s.albumId          FROM song s WHERE s.liked = 1 OR s.inLibrary IS NOT NULL ORDER BY s.liked DESC, s.totalPlayTime DESC"
-    );
-    let mut st = c.prepare_cached(&sql)?;
-    let out = st
-        .query_map([], |r| {
             Ok(SongRow {
                 id: r.get(0)?,
                 title: r.get(1)?,

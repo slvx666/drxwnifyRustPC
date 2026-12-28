@@ -10,7 +10,9 @@ use drx_social::friends::{DEVELOPER_PUBKEY, FriendData, FriendsState, TrackRef};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::RefCell;
 
+type PreviewMap = std::collections::HashMap<String, drx_app::chats::ChatPreview>;
 thread_local! {
+    static PREVIEWS: RefCell<std::rc::Rc<PreviewMap>> = RefCell::new(Default::default());
     /// The friend whose page is open, and the tracks its list shows.
     static OPEN: RefCell<Option<String>> = const { RefCell::new(None) };
     static TAB: RefCell<String> = RefCell::new("chat".into());
@@ -30,6 +32,164 @@ thread_local! {
     static FORWARD: RefCell<Option<(String, Vec<String>)>> = const { RefCell::new(None) };
     static TRACKS: RefCell<Vec<drx_catalog::model::Track>> = const { RefCell::new(Vec::new()) };
     static WATCHING: RefCell<bool> = const { RefCell::new(false) };
+    /// Pinned friends for the current profile (`friends.xml`, key `pinned`), loaded once per path.
+    static PINNED: RefCell<Option<(std::path::PathBuf, Vec<String>)>> = const { RefCell::new(None) };
+}
+
+const PINNED_KEY: &str = "pinned";
+
+thread_local! {
+    static PIN_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn parse_pinned(json: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(pk) = item.as_str() else { continue };
+        if !pk.is_empty() && !out.iter().any(|p: &String| p.as_str() == pk) {
+            out.push(pk.to_string());
+        }
+    }
+    out
+}
+
+fn toggle_pinned(pinned: &mut Vec<String>, pubkey: &str) -> bool {
+    if let Some(pos) = pinned.iter().position(|p| p.as_str() == pubkey) {
+        pinned.remove(pos);
+        false
+    } else if !pubkey.is_empty() {
+        pinned.push(pubkey.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+fn read_pinned_from_file(path: &std::path::Path) -> Vec<String> {
+    let Ok(xml) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    drx_core::shared_prefs::SharedPrefs::parse(&xml)
+        .ok()
+        .and_then(|sp| sp.get_str(PINNED_KEY).map(parse_pinned))
+        .unwrap_or_default()
+}
+
+// Reuse the app's blocking pool. A burst of changes needs only the current
+// write and the most recent order, with no background thread kept alive.
+fn save_pins(ui: &MainWindow, app: &App, order: Vec<String>) {
+    if PIN_WRITE.replace(true) {
+        return;
+    }
+    let (weak, worker) = (ui.as_weak(), app.clone());
+    app.runtime().spawn_blocking(move || {
+        let saved = worker.set_friend_pins(&order);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            PIN_WRITE.set(false);
+            let latest = pinned_list(&worker);
+            if latest != order {
+                save_pins(&ui, &worker, latest);
+            } else if saved.is_err() {
+                PINNED.with_borrow_mut(|pins| *pins = None);
+                render(&ui, &worker);
+                ui.set_toast("Не удалось сохранить порядок друзей".into());
+            }
+        });
+    });
+}
+
+fn ensure_pinned(path: &std::path::Path) {
+    let cached = PINNED.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|(p, _)| p.as_path() == path)
+    });
+    if cached {
+        return;
+    }
+    let list = read_pinned_from_file(path);
+    PINNED.with(|cell| {
+        *cell.borrow_mut() = Some((path.to_path_buf(), list));
+    });
+}
+
+fn pinned_list(app: &App) -> Vec<String> {
+    let path = app.profile().shared_prefs(drx_core::keys::sp::FRIENDS);
+    ensure_pinned(&path);
+    PINNED.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|(_, list)| list.clone())
+            .unwrap_or_default()
+    })
+}
+
+fn toggle_pin_for_app(ui: &MainWindow, app: &App, pubkey: &str) -> Option<bool> {
+    let pk = pubkey.trim();
+    if pk.is_empty() {
+        return None;
+    }
+    let friends = app.friends()?;
+    let is_friend = friends
+        .state()
+        .borrow()
+        .friends
+        .iter()
+        .any(|f| f.pubkey == pk);
+    let path = app.profile().shared_prefs(drx_core::keys::sp::FRIENDS);
+    ensure_pinned(&path);
+    let (now_pinned, updated) = PINNED.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (_, list) = guard.as_mut()?;
+        let already = list.iter().any(|p| p.as_str() == pk);
+        if !already && !is_friend {
+            return None;
+        }
+        let now_pinned = toggle_pinned(list, pk);
+        Some((now_pinned, list.clone()))
+    })?;
+    save_pins(ui, app, updated);
+    Some(now_pinned)
+}
+
+/// Pinned friends first (in pin order), then unread, live, and the most recent listeners (stable).
+fn sort_friends(
+    friends: &mut [drx_social::friends::Friend],
+    pinned: &[String],
+    data: &std::collections::HashMap<String, FriendData>,
+    previews: &std::collections::HashMap<String, drx_app::chats::ChatPreview>,
+    now_ms: i64,
+) {
+    let pin_pos: std::collections::HashMap<&str, usize> = pinned
+        .iter()
+        .enumerate()
+        .map(|(i, pk)| (pk.as_str(), i))
+        .collect();
+    friends.sort_by_key(|fr| match pin_pos.get(fr.pubkey.as_str()) {
+        Some(&i) => (
+            0u8,
+            i,
+            std::cmp::Reverse(false),
+            std::cmp::Reverse(false),
+            std::cmp::Reverse(0i64),
+        ),
+        None => {
+            let n = data.get(&fr.pubkey).and_then(|d| d.now.as_ref());
+            let unread = previews.get(&fr.pubkey).is_some_and(|p| p.unread > 0);
+            let live = n.is_some_and(|n| n.is_live(now_ms));
+            let at = n.map_or(0, |n| n.at);
+            (
+                1u8,
+                0usize,
+                std::cmp::Reverse(unread),
+                std::cmp::Reverse(live),
+                std::cmp::Reverse(at),
+            )
+        }
+    });
 }
 
 fn now_ms() -> i64 {
@@ -335,7 +495,11 @@ fn initial(name: &str) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+#[path = "music_picker.rs"]
+mod music_picker;
+
 pub fn wire(ui: &MainWindow, app: &App) {
+    music_picker::wire(ui, app);
     let (app2, ui_w) = (app.clone(), ui.as_weak());
     ui.on_friends_copy(move |what| {
         let Some(ui) = ui_w.upgrade() else { return };
@@ -367,10 +531,16 @@ pub fn wire(ui: &MainWindow, app: &App) {
     let (app2, ui_w) = (app.clone(), ui.as_weak());
     ui.on_friend_open(move |p| {
         let Some(ui) = ui_w.upgrade() else { return };
-        OPEN.with(|o| *o.borrow_mut() = Some(p.to_string()));
+        let Some(f) = app2.friends() else { return };
+        let own = p.is_empty() || p.as_str() == f.me();
+        let key = if own { f.me() } else { p.to_string() };
+        if own {
+            app2.runtime().spawn(async move { f.refresh_my_portrait().await; });
+        }
+        OPEN.with(|o| *o.borrow_mut() = Some(key));
         UNREAD_AT.with(|u| *u.borrow_mut() = None);
         SELECTED.with(|s| s.borrow_mut().clear());
-        TAB.with(|t| *t.borrow_mut() = "chat".into());
+        TAB.with(|t| *t.borrow_mut() = (if own { "portrait" } else { "chat" }).into());
         REPLYING.with(|r| *r.borrow_mut() = None);
         ui.set_friend_chat_replying("".into());
         crate::portrait_view::reset();
@@ -390,6 +560,22 @@ pub fn wire(ui: &MainWindow, app: &App) {
             app2.remember_tracks(std::slice::from_ref(&t));
             app2.play_tracks(vec![t], 0);
         }
+    });
+    let (app2, ui_w) = (app.clone(), ui.as_weak());
+    ui.on_friend_toggle_pin(move |p| {
+        let Some(ui) = ui_w.upgrade() else { return };
+        let Some(now_pinned) = toggle_pin_for_app(&ui, &app2, p.as_str()) else {
+            return;
+        };
+        ui.set_toast(
+            if now_pinned {
+                "Друг закреплён"
+            } else {
+                "Друг откреплён"
+            }
+            .into(),
+        );
+        render(&ui, &app2);
     });
     let (app2, ui_w) = (app.clone(), ui.as_weak());
     ui.on_friend_back(move || {
@@ -458,6 +644,12 @@ pub fn wire(ui: &MainWindow, app: &App) {
         }
         let editing = EDITING.with(|e| e.borrow().clone());
         let replying = REPLYING.with(|r| r.borrow().clone());
+        if editing.is_none() && music_picker::send_link(&ui, &app2, peer.clone(), text.to_string(), replying.clone()) {
+            ui.set_friend_chat_text("".into());
+            REPLYING.with(|r| *r.borrow_mut() = None);
+            ui.set_friend_chat_replying("".into());
+            return;
+        }
         let res = match (&editing, &replying) {
             (Some(id), _) => app2.edit_chat(&peer, id, &text),
             (None, Some(re)) => app2.send_chat_reply(&peer, &text, re),
@@ -696,13 +888,20 @@ pub fn wire(ui: &MainWindow, app: &App) {
         let Some(m) = CHAT_MUSIC.with(|c| c.borrow().get(i as usize).cloned().flatten()) else {
             return;
         };
+        if let Some(id) = m.id.strip_prefix("yt:").filter(|s| s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+            drx_platform::open_url(&format!("https://www.youtube.com/watch?v={id}"));
+            return;
+        }
         match m.kind.as_str() {
             "album" => ui.invoke_open_album(m.id.into()),
             "artist" => ui.invoke_open_artist(m.id.into()),
             "playlist" if drx_app::playlists::is_editable_id(&m.id) => {
                 crate::nav::go_playlist(&ui, &app2, &m.id, &m.title)
             }
-            "playlist" => ui.set_toast("Этот плейлист открывается на телефоне".into()),
+            "playlist" => {
+                let spec = music_picker::playlist(&m.id);
+                crate::nav::go_page(&ui, &app2, crate::nav::Page::list(spec, &m.title, &m.id, m.cover));
+            }
             _ => {
                 let r = TrackRef {
                     title: m.title,
@@ -769,6 +968,7 @@ pub fn wire(ui: &MainWindow, app: &App) {
     });
     let ui_w = ui.as_weak();
     ui.on_friends_clear_found(move || {
+        stop_people_search();
         if let Some(ui) = ui_w.upgrade() {
             ui.set_friends_found(ModelRc::new(
                 VecModel::from(Vec::<FriendRequestItem>::new()),
@@ -810,6 +1010,7 @@ fn add(ui: &MainWindow, app: &App, code: String, name: String) {
             let Some(ui) = ui_w.upgrade() else { return };
             match res {
                 Ok(()) => {
+                    ui.invoke_friends_clear_found();
                     ui.set_friends_add_text("".into());
                     ui.set_toast("Заявка отправлена".into());
                 }
@@ -818,6 +1019,20 @@ fn add(ui: &MainWindow, app: &App, code: String, name: String) {
             render(&ui, &app2);
         });
     });
+}
+
+thread_local! {
+    static PEOPLE_SEARCH: std::cell::RefCell<(u64,Option<tokio::task::JoinHandle<()>>)> = const {std::cell::RefCell::new((0, None))};
+}
+
+fn stop_people_search() -> u64 {
+    PEOPLE_SEARCH.with_borrow_mut(|(ticket, task)| {
+        if let Some(old) = task.take() {
+            old.abort();
+        }
+        *ticket = ticket.wrapping_add(1);
+        *ticket
+    })
 }
 
 /// «Найти по нику»: who allowed being found with that name (the relays get a few seconds).
@@ -831,9 +1046,13 @@ fn search_people(ui: &MainWindow, app: &App, query: String) {
     ));
     ui.set_friends_found_status(format!("Ищу «{query}»…").into());
     let (app2, ui_w) = (app.clone(), ui.as_weak());
-    app.runtime().spawn(async move {
+    let ticket = stop_people_search();
+    let task = app.runtime().spawn(async move {
         let found = app2.search_people(&query).await;
         let _ = slint::invoke_from_event_loop(move || {
+            if PEOPLE_SEARCH.with_borrow(|(latest, _)| *latest != ticket) {
+                return;
+            }
             let Some(ui) = ui_w.upgrade() else { return };
             let known: Vec<String> = app2
                 .friends_state()
@@ -878,6 +1097,7 @@ fn search_people(ui: &MainWindow, app: &App, query: String) {
             ui.set_friends_found(ModelRc::new(VecModel::from(items)));
         });
     });
+    PEOPLE_SEARCH.with_borrow_mut(|(_, pending)| *pending = Some(task));
 }
 
 fn hex_bytes(h: &str) -> Vec<u8> {
@@ -887,6 +1107,14 @@ fn hex_bytes(h: &str) -> Vec<u8> {
 }
 
 /// The page opened: follow the relays (once) and draw.
+pub fn chat_updated(ui: &MainWindow, app: &App, rows: Vec<drx_app::chats::ChatPreview>) {
+    let previews = rows.into_iter().map(|p| (p.peer.clone(), p)).collect::<PreviewMap>();
+    PREVIEWS.with(|p| *p.borrow_mut() = std::rc::Rc::new(previews));
+    if ui.get_view_friends() && (!ui.get_friend_page() || TAB.with(|t| t.borrow().as_str() == "chat")) {
+        render(ui, app);
+    }
+}
+
 pub fn show(ui: &MainWindow, app: &App) {
     ui.set_view_title("Друзья".into());
     ui.set_friends_available(app.friends().is_some());
@@ -896,24 +1124,6 @@ pub fn show(ui: &MainWindow, app: &App) {
         return;
     }
     app.start_friends_live();
-    app.start_chats_live();
-    if let Some(mut rx) = app.chats_version() {
-        let (app2, ui_w) = (app.clone(), ui.as_weak());
-        app.runtime().spawn(async move {
-            while rx.changed().await.is_ok() {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                let (app3, ui_w) = (app2.clone(), ui_w.clone());
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_w.upgrade()
-                        && ui.get_view_friends()
-                        && (!ui.get_friend_page() || TAB.with(|t| t.borrow().as_str() == "chat"))
-                    {
-                        render(&ui, &app3);
-                    }
-                });
-            }
-        });
-    }
     {
         let mut rx = app.listen_along_version();
         let (app2, ui_w) = (app.clone(), ui.as_weak());
@@ -965,7 +1175,25 @@ fn status(d: Option<&FriendData>) -> (String, bool) {
 fn render(ui: &MainWindow, app: &App) {
     redraw_when_typing_ends(ui, app);
     let Some(f) = app.friends() else { return };
-    let st: FriendsState = f.state().borrow().clone();
+    let open = OPEN.with(|o| o.borrow().clone());
+    // Histories, shared playlists and likes are only needed for the open peer.
+    let st = {
+        let rx = f.state();
+        let state = rx.borrow();
+        FriendsState {
+            friends: state.friends.clone(),
+            requests: state.requests.clone(),
+            data: state.data.iter().map(|(key, d)| {
+                let item = if open.as_ref() == Some(key) {
+                    d.clone()
+                } else {
+                    FriendData { name: d.name.clone(), avatar: d.avatar.clone(), now: d.now.clone(), ..Default::default() }
+                };
+                (key.clone(), item)
+            }).collect(),
+            ..Default::default()
+        }
+    };
     let me = f.me();
     let mine = st.data.get(&me);
     let my_name = plain(&mine.and_then(|d| d.name.clone()).unwrap_or_default());
@@ -1001,21 +1229,10 @@ fn render(ui: &MainWindow, app: &App) {
 
     let mut friends = st.friends.clone();
     let t = now_ms();
-    let previews: std::collections::HashMap<String, drx_app::chats::ChatPreview> = app
-        .chat_previews()
-        .into_iter()
-        .map(|p| (p.peer.clone(), p))
-        .collect();
-    // Unread chats first, then who plays now, then the most recent listeners.
-    friends.sort_by_key(|fr| {
-        let n = st.data.get(&fr.pubkey).and_then(|d| d.now.as_ref());
-        let unread = previews.get(&fr.pubkey).is_some_and(|p| p.unread > 0);
-        (
-            std::cmp::Reverse(unread),
-            std::cmp::Reverse(n.is_some_and(|n| n.is_live(t))),
-            std::cmp::Reverse(n.map_or(0, |n| n.at)),
-        )
-    });
+    let previews = PREVIEWS.with(|p| p.borrow().clone());
+    let pinned = pinned_list(app);
+    let pinned_set: std::collections::HashSet<&str> = pinned.iter().map(String::as_str).collect();
+    sort_friends(&mut friends, &pinned, &st.data, &previews, t);
     let cards: Vec<FriendCardItem> = friends
         .iter()
         .map(|fr| {
@@ -1043,6 +1260,7 @@ fn render(ui: &MainWindow, app: &App) {
                 name: name.into(),
                 status: status.into(),
                 live,
+                pinned: pinned_set.contains(fr.pubkey.as_str()),
                 has_avatar: av.is_some(),
                 avatar: av.unwrap_or_default(),
                 developer: fr.pubkey == DEVELOPER_PUBKEY,
@@ -1074,7 +1292,7 @@ fn render(ui: &MainWindow, app: &App) {
         .collect();
     ui.set_friends_cards(ModelRc::new(VecModel::from(cards)));
 
-    let open = OPEN.with(|o| o.borrow().clone());
+    ui.set_friend_own(open.as_ref() == Some(&me));
     ui.set_friend_page(open.is_some());
     let Some(p) = open else { return };
     let d = st.data.get(&p);
@@ -1089,7 +1307,7 @@ fn render(ui: &MainWindow, app: &App) {
         })
         .filter(|n| !n.trim().is_empty())
         .map(|n| plain(&n))
-        .unwrap_or_else(|| "Друг".into());
+        .unwrap_or_else(|| if p == me { "Мой профиль".into() } else { "Друг".into() });
     let along = app.listening_along().as_deref() == Some(p.as_str());
     ui.set_friend_along(along);
     ui.set_friend_can_along(
@@ -1100,6 +1318,7 @@ fn render(ui: &MainWindow, app: &App) {
     ui.set_friend_typing(typing);
     ui.set_friend_status(
         match d.and_then(|d| d.now.as_ref()) {
+            _ if p == me => "Мой музыкальный портрет".to_string(),
             _ if typing => "печатает…".to_string(),
             Some(n) if along => format!("слушаю вместе: {} — {}", n.track.title, n.track.artist),
             Some(n) if n.is_live(t) => format!("слушает: {} — {}", n.track.title, n.track.artist),
@@ -1185,7 +1404,7 @@ fn render(ui: &MainWindow, app: &App) {
                 }
                 .into(),
                 liked: false,
-                downloaded: false,
+                downloaded: app.is_downloaded(&tr.id),
                 index: i as i32 + 1,
                 has_cover: cover.is_some(),
                 cover: cover.unwrap_or_default(),
@@ -1197,6 +1416,25 @@ fn render(ui: &MainWindow, app: &App) {
         .collect();
     TRACKS.with(|t| *t.borrow_mut() = tracks);
     ui.set_friend_tracks(ModelRc::new(VecModel::from(items)));
+}
+
+pub fn refresh_downloads(ui: &MainWindow, app: &App) {
+    use slint::Model;
+    if !ui.get_friend_page() {
+        return;
+    }
+    let rows = ui.get_friend_tracks();
+    TRACKS.with(|tracks| {
+        for (i, track) in tracks.borrow().iter().enumerate() {
+            let downloaded = app.is_downloaded(&track.id);
+            if let Some(mut row) = rows.row_data(i)
+                && row.downloaded != downloaded
+            {
+                row.downloaded = downloaded;
+                rows.set_row_data(i, row);
+            }
+        }
+    });
 }
 
 /// The conversation with `peer` (the newest 300 messages); opening it reads the friend's messages.
@@ -1269,6 +1507,13 @@ fn render_chat(ui: &MainWindow, app: &App, peer: &str) {
             let unread_bar = unread_id.as_deref() == Some(m.id.as_str());
             let music = m.music.as_ref();
             let cover = music.and_then(|c| c.cover.as_deref()).and_then(|u| {
+                if music.is_some_and(|c| c.kind == "track" && !c.id.starts_with("yt:")) {
+                    return None; // Audio bubbles use a play button, no thumbnail.
+                }
+                if music.is_some_and(|c| c.kind == "album" || c.kind == "playlist" || c.id.starts_with("yt:")) {
+                    let size = if i + 12 >= rows.len() { 240 } else { crate::ROW_COVER };
+                    return crate::cover_r(app, u, size, size as f32 * 0.05);
+                }
                 crate::cover_r(
                     app,
                     u,
@@ -1320,7 +1565,8 @@ fn render_chat(ui: &MainWindow, app: &App, peer: &str) {
                 state: m.state as i32,
                 read: m.read,
                 has_music: music.is_some(),
-                music_kind: music.map(|c| c.kind.clone()).unwrap_or_default().into(),
+                music_kind: music.map(|c| if c.id.starts_with("yt:") { "video".into() } else { c.kind.clone() }).unwrap_or_default().into(),
+                music_time: music.filter(|c| c.duration_ms > 0).map(|c| crate::fmt_time(c.duration_ms as f64 / 1000.)).unwrap_or_default().into(),
                 music_title: music.map(|c| c.title.clone()).unwrap_or_default().into(),
                 music_by: music.map(|c| c.by.clone()).unwrap_or_default().into(),
                 has_music_cover: cover.is_some(),
@@ -1445,5 +1691,127 @@ mod tests {
             "Demo ok"
         );
         assert_eq!(super::plain("шура"), "шура");
+    }
+
+    #[test]
+    fn pinned_order_and_xml_roundtrip() {
+        use drx_app::chats::ChatPreview;
+        use drx_social::friends::{Friend, FriendData, NowPlaying, TrackRef};
+        use std::collections::HashMap;
+
+        assert_eq!(
+            super::parse_pinned(r#"["b", "", 42, "b", "a"]"#),
+            vec!["b".to_string(), "a".to_string()]
+        );
+        assert!(super::parse_pinned("not-json").is_empty());
+
+        let mut pinned = Vec::new();
+        assert!(super::toggle_pinned(&mut pinned, "a"));
+        assert!(super::toggle_pinned(&mut pinned, "b"));
+        assert!(!super::toggle_pinned(&mut pinned, ""));
+        assert!(!super::toggle_pinned(&mut pinned, "a"));
+        assert!(super::toggle_pinned(&mut pinned, "a"));
+        assert_eq!(pinned, vec!["b", "a"]);
+
+        let friend = |pk: &str| Friend {
+            pubkey: pk.into(),
+            name: pk.into(),
+            added_at: 0,
+        };
+        let mut friends = vec![
+            friend("idle1"),
+            friend("a"),
+            friend("recent"),
+            friend("idle2"),
+            friend("unread"),
+            friend("live"),
+            friend("b"),
+        ];
+        let now_ms = 1_000_000;
+        let playing = |playing: bool, at: i64| FriendData {
+            now: Some(NowPlaying {
+                track: TrackRef::default(),
+                position_ms: 0,
+                playing,
+                at,
+                listen_along: false,
+            }),
+            ..FriendData::default()
+        };
+        let mut data = HashMap::new();
+        data.insert("live".into(), playing(true, now_ms - 1_000));
+        data.insert("recent".into(), playing(false, now_ms - 5_000));
+        data.insert("a".into(), playing(false, now_ms - 90_000));
+        let mut previews = HashMap::new();
+        previews.insert(
+            "unread".into(),
+            ChatPreview {
+                peer: "unread".into(),
+                text: "hi".into(),
+                ts: now_ms,
+                mine: false,
+                music: None,
+                unread: 2,
+            },
+        );
+        let with_missing = vec!["missing".to_string(), "b".to_string(), "a".to_string()];
+        super::sort_friends(&mut friends, &with_missing, &data, &previews, now_ms);
+        let order: Vec<&str> = friends.iter().map(|f| f.pubkey.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["b", "a", "unread", "live", "recent", "idle1", "idle2"]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = drx_app::App::start(
+            drx_core::paths::Profile::at(dir.path()),
+            drx_app::EditionProfile::mini(),
+        )
+        .unwrap();
+        let path = app.profile().shared_prefs(drx_core::keys::sp::FRIENDS);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let initial = r#"<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <string name="sk">deadbeef</string>
+    <string name="friends">[{&quot;p&quot;:&quot;a&quot;,&quot;n&quot;:&quot;A&quot;,&quot;t&quot;:1}]</string>
+    <string name="privacy">{&quot;now&quot;:&quot;FRIENDS&quot;}</string>
+    <boolean name="reviewsAccess" value="true" />
+    <set name="dismissed">
+        <string>old</string>
+    </set>
+</map>
+"#;
+        std::fs::write(&path, initial).unwrap();
+        app.set_friend_pins(&pinned).unwrap();
+        assert_eq!(super::read_pinned_from_file(&path), vec!["b", "a"]);
+        let parsed =
+            drx_core::shared_prefs::SharedPrefs::parse(&std::fs::read_to_string(&path).unwrap())
+                .unwrap();
+        assert_eq!(parsed.get_str("pinned"), Some(r#"["b","a"]"#));
+        assert_eq!(parsed.get_str("sk"), Some("deadbeef"));
+        assert_eq!(
+            parsed.get_str("friends"),
+            Some(r#"[{"p":"a","n":"A","t":1}]"#)
+        );
+        assert_eq!(parsed.get_str("privacy"), Some(r#"{"now":"FRIENDS"}"#));
+        assert_eq!(
+            parsed.values.get("reviewsAccess"),
+            Some(&drx_core::shared_prefs::SpValue::Bool(true))
+        );
+        assert_eq!(
+            parsed.values.get("dismissed"),
+            Some(&drx_core::shared_prefs::SpValue::Set(vec!["old".into()]))
+        );
+
+        app.set_friend_pins(&[]).unwrap();
+        let parsed =
+            drx_core::shared_prefs::SharedPrefs::parse(&std::fs::read_to_string(&path).unwrap())
+                .unwrap();
+        assert_eq!(parsed.get_str("pinned"), Some("[]"));
+
+        // Corrupt XML is never overwritten.
+        std::fs::write(&path, "<map><broken").unwrap();
+        assert!(app.set_friend_pins(&pinned).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "<map><broken");
     }
 }

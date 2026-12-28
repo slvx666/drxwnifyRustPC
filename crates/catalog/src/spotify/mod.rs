@@ -14,6 +14,29 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+fn search_sections(v: &Value) -> Result<(SearchResults, bool)> {
+    let data = &v["data"]["searchV2"];
+    let result = parse::search_all(v);
+    let groups = [
+        ("tracksV2", result.tracks.len()),
+        ("artists", result.artists.len()),
+        ("albumsV2", result.albums.len()),
+        ("playlists", result.playlists.len()),
+    ];
+    let mut valid = 0;
+    for (name, count) in groups {
+        if let Some(items) = data[name]["items"].as_array()
+            && (items.is_empty() || count > 0)
+        {
+            valid += 1;
+        }
+    }
+    if valid == 0 {
+        return Err(SpotifyError::Shape("searchDesktop"));
+    }
+    Ok((result, valid < groups.len()))
+}
+
 const GQL_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
 const HASH_REGISTRY: &str = "https://francescograzioso.github.io/Meld/spotify-gql-hashes.json";
 
@@ -396,13 +419,21 @@ impl Spotify {
 
     /// Everything at once: tracks, artists, albums, playlists (`searchDesktop`, the search page).
     pub async fn search_all(&self, query: &str, limit: u32) -> Result<SearchResults> {
+        self.search_sections(query, limit)
+            .await
+            .map(|(results, _)| results)
+    }
+
+    /// Return usable sections even if others went missing. Partial results
+    /// can be shown at once but should be retried on the next search.
+    pub async fn search_sections(&self, query: &str, limit: u32) -> Result<(SearchResults, bool)> {
         let vars = json!({
             "searchTerm": query, "offset": 0, "limit": limit, "numberOfTopResults": 5,
             "includeAudiobooks": false, "includeArtistHasConcertsField": false, "includePreReleases": false,
             "includeLocalConcertsField": false, "includeAuthors": false
         });
         let v = self.graphql("searchDesktop", vars).await?;
-        Ok(parse::search_all(&v))
+        search_sections(&v)
     }
 
     /// Artist search (the same `searchDesktop` query, artists part).
@@ -487,4 +518,16 @@ mod live {
             }
         });
     }
+}
+
+#[test]
+fn search_missing_sections_are_partial_not_empty_hits() {
+    let mut data = json!({"data":{"searchV2":{"tracksV2":{"items":[]}, "artists":{"items":[]},
+      "albumsV2":{"items":[]}, "playlists":{"items":[]}}}});
+    assert!(!search_sections(&data).unwrap().1);
+    data["data"]["searchV2"]["tracksV2"] = Value::Null;
+    assert!(search_sections(&data).unwrap().1);
+    data["data"]["searchV2"]["tracksV2"] = json!({"items":[{"malformed":true}]});
+    assert!(search_sections(&data).unwrap().1);
+    assert!(search_sections(&json!({})).is_err());
 }
