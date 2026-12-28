@@ -1,5 +1,4 @@
-//! The sleep timer button in the player bar: a menu of times, «at the end of the track», fade-out and «wait for
-//! the track to end» (kept in the settings); the time left next to the button while it runs.
+//! Sleep timer controls in Sound settings.
 
 use crate::MainWindow;
 use drx_app::App;
@@ -21,11 +20,13 @@ fn left(ms: i64) -> String {
 }
 
 pub fn wire(ui: &MainWindow, app: &App) {
-    ui.set_sleep_fade(app.pref_i64(FADE_KEY) == Some(1));
-    ui.set_sleep_after(app.pref_i64(AFTER_KEY) == Some(1));
+    ui.global::<crate::SleepUi>()
+        .set_sleep_fade(app.pref_i64(FADE_KEY) == Some(1));
+    ui.global::<crate::SleepUi>()
+        .set_sleep_after(app.pref_i64(AFTER_KEY) == Some(1));
     {
         let (app2, ui_w) = (app.clone(), ui.as_weak());
-        ui.on_sleep_set(move |m| {
+        ui.global::<crate::SleepUi>().on_sleep_set(move |m| {
             let Some(ui) = ui_w.upgrade() else { return };
             match m {
                 0 => {
@@ -33,11 +34,15 @@ pub fn wire(ui: &MainWindow, app: &App) {
                     ui.set_toast("Таймер сна выключен".into());
                 }
                 -1 => {
-                    app2.sleep_start(None, false, ui.get_sleep_fade());
+                    app2.sleep_start(None, false, ui.global::<crate::SleepUi>().get_sleep_fade());
                     ui.set_toast("Пауза в конце этого трека".into());
                 }
                 m => {
-                    app2.sleep_start(Some(m as u32), ui.get_sleep_after(), ui.get_sleep_fade());
+                    app2.sleep_start(
+                        Some(m as u32),
+                        ui.global::<crate::SleepUi>().get_sleep_after(),
+                        ui.global::<crate::SleepUi>().get_sleep_fade(),
+                    );
                     ui.set_toast(format!("Таймер сна: {} мин", m).into());
                 }
             }
@@ -46,17 +51,17 @@ pub fn wire(ui: &MainWindow, app: &App) {
     }
     {
         let (app2, ui_w) = (app.clone(), ui.as_weak());
-        ui.on_sleep_option(move |o| {
+        ui.global::<crate::SleepUi>().on_sleep_option(move |o| {
             let Some(ui) = ui_w.upgrade() else { return };
             let (key, on) = match o.as_str() {
                 "fade" => {
-                    let v = !ui.get_sleep_fade();
-                    ui.set_sleep_fade(v);
+                    let v = !ui.global::<crate::SleepUi>().get_sleep_fade();
+                    ui.global::<crate::SleepUi>().set_sleep_fade(v);
                     (FADE_KEY, v)
                 }
                 _ => {
-                    let v = !ui.get_sleep_after();
-                    ui.set_sleep_after(v);
+                    let v = !ui.global::<crate::SleepUi>().get_sleep_after();
+                    ui.global::<crate::SleepUi>().set_sleep_after(v);
                     (AFTER_KEY, v)
                 }
             };
@@ -72,7 +77,7 @@ thread_local! {
 
 fn refresh(ui: &MainWindow, app: &App) {
     let s = app.sleep_timer().borrow().clone();
-    ui.set_sleep_on(s.active());
+    ui.global::<crate::SleepUi>().set_sleep_on(s.active());
     let label = match s.until {
         Some(until) => {
             left(
@@ -86,8 +91,8 @@ fn refresh(ui: &MainWindow, app: &App) {
         None if s.end_of_song => "конец трека".into(),
         None => String::new(),
     };
-    if ui.get_sleep_label() != label.as_str() {
-        ui.set_sleep_label(label.into());
+    if ui.global::<crate::SleepUi>().get_sleep_label() != label.as_str() {
+        ui.global::<crate::SleepUi>().set_sleep_label(label.into());
     }
     // The time left, once a second — only while the timer runs (it also notices when it fired).
     TIMER.with(|t| {

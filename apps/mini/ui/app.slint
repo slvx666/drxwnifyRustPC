@@ -325,7 +325,16 @@ export global StatsUi {
     callback act();
 }
 
-// «Темп и тон» in the player bar.
+export global SleepUi {
+    in property <bool> sleep-on;
+    in property <string> sleep-label;
+    in-out property <bool> sleep-fade;
+    in-out property <bool> sleep-after;
+    callback sleep-set(int);
+    callback sleep-option(string);
+}
+
+// Playback controls in Sound settings.
 export global TempoUi {
     in property <float> tempo: 1;
     in property <int> pitch;
@@ -1882,6 +1891,8 @@ component RestoreDialog inherits Rectangle {
 }
 
 component SettingsPage inherits Rectangle {
+    property <bool> edit-tempo;
+    property <bool> edit-sleep;
     horizontal-stretch: 1;
     // At small centre widths the section picker takes the place of the left rail.
     min-width: 0;
@@ -2212,6 +2223,53 @@ component SettingsPage inherits Rectangle {
                     // ================= 1: ЗВУК =================
                     if !root.searching && root.active == 1: VerticalLayout {
                         spacing: Grid.gap;
+                        Caption { text: "ВОСПРОИЗВЕДЕНИЕ"; }
+                        SettingRow {
+                            label: "Темп и тон";
+                            hint: round(TempoUi.tempo * 100) / 100 + "× · Тон " + (TempoUi.pitch > 0 ? "+" : "") + TempoUi.pitch;
+                            Middle { Pill { label: root.edit-tempo ? "Свернуть" : "Изменить"; clicked => { root.edit-tempo = !root.edit-tempo; } } }
+                        }
+                        if root.edit-tempo: VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Темп"; font-family: Theme.body-font; font-size: 14px; color: Theme.dim; vertical-alignment: center; horizontal-stretch: 1; }
+                                IconButton { icon: Icons.minus; size: 30px; icon-size: 14px; filled: true; clicked => { TempoUi.set(TempoUi.tempo - 0.05, TempoUi.pitch); } }
+                                Text { text: round(TempoUi.tempo * 100) / 100 + "×"; min-width: 52px; horizontal-alignment: center; font-family: Theme.body-font; font-weight: 700; font-size: 15px; color: Theme.text; vertical-alignment: center; }
+                                IconButton { icon: Icons.plus; size: 30px; icon-size: 14px; filled: true; clicked => { TempoUi.set(TempoUi.tempo + 0.05, TempoUi.pitch); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Тон"; font-family: Theme.body-font; font-size: 14px; color: Theme.dim; vertical-alignment: center; horizontal-stretch: 1; }
+                                IconButton { icon: Icons.minus; size: 30px; icon-size: 14px; filled: true; clicked => { TempoUi.set(TempoUi.tempo, TempoUi.pitch - 1); } }
+                                Text { text: (TempoUi.pitch > 0 ? "+" : "") + TempoUi.pitch; min-width: 52px; horizontal-alignment: center; font-family: Theme.body-font; font-weight: 700; font-size: 15px; color: Theme.text; vertical-alignment: center; }
+                                IconButton { icon: Icons.plus; size: 30px; icon-size: 14px; filled: true; clicked => { TempoUi.set(TempoUi.tempo, TempoUi.pitch + 1); } }
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                Pill { label: "Сбросить"; clicked => { TempoUi.set(1, 0); } }
+                            }
+                        }
+                        SettingRow {
+                            label: "Таймер сна";
+                            hint: SleepUi.sleep-on ? SleepUi.sleep-label : "Выключен";
+                            Middle { Pill { label: root.edit-sleep ? "Свернуть" : "Настроить"; clicked => { root.edit-sleep = !root.edit-sleep; } } }
+                        }
+                        if root.edit-sleep: VerticalLayout {
+                            spacing: 2px;
+                            ActionRow { icon: Icons.clock; label: "15 минут"; clicked => { SleepUi.sleep-set(15); } }
+                            ActionRow { icon: Icons.clock; label: "30 минут"; clicked => { SleepUi.sleep-set(30); } }
+                            ActionRow { icon: Icons.clock; label: "45 минут"; clicked => { SleepUi.sleep-set(45); } }
+                            ActionRow { icon: Icons.clock; label: "1 час"; clicked => { SleepUi.sleep-set(60); } }
+                            ActionRow { icon: Icons.clock; label: "1,5 часа"; clicked => { SleepUi.sleep-set(90); } }
+                            ActionRow { icon: Icons.track-next; label: "В конце трека"; clicked => { SleepUi.sleep-set(-1); } }
+                            HLine { }
+                            ActionRow { label: "Плавное затухание"; checked: SleepUi.sleep-fade; clicked => { SleepUi.sleep-option("fade"); } }
+                            ActionRow { label: "Дождаться конца трека"; checked: SleepUi.sleep-after; clicked => { SleepUi.sleep-option("after"); } }
+                            if SleepUi.sleep-on: HLine { }
+                            if SleepUi.sleep-on: ActionRow { icon: Icons.x; label: "Выключить таймер"; clicked => { SleepUi.sleep-set(0); } }
+                        }
+                        HLine { }
                         Caption { text: "ПАРАМЕТРЫ ЗВУКА"; }
                         SettingRow {
                             label: "Нормализация громкости";
@@ -4365,13 +4423,6 @@ component PlayerBar inherits HorizontalLayout {
     callback set-day(bool);
     callback toggle-shuffle();
     callback cycle-repeat();
-    // Sleep timer (Android SleepTimer): minutes, -1 = at the end of the track, 0 = off.
-    in property <bool> sleep-on;
-    in property <string> sleep-label; // «23:41» or «конец трека» while on
-    in property <bool> sleep-fade;
-    in property <bool> sleep-after;
-    callback sleep-set(int);
-    callback sleep-option(string); // fade | after
     in property <bool> queue-open;
     callback toggle-queue();
     in property <bool> lyrics-open;
@@ -4459,102 +4510,6 @@ component PlayerBar inherits HorizontalLayout {
         padding-right: 24px;
         spacing: 4px;
         alignment: end;
-        if root.sleep-on: Text {
-            text: root.sleep-label;
-            font-family: Theme.body-font; font-size: 13px; color: Theme.accent;
-            vertical-alignment: center;
-        }
-        // «Темп и тон» (the phone's player menu): the speed as a word, lit when not as recorded.
-        Middle {
-            Rectangle {
-                property <bool> changed: TempoUi.tempo != 1 || TempoUi.pitch != 0;
-                width: max(36px, tl.preferred-width + 14px);
-                height: 32px;
-                border-radius: 16px;
-                background: tpa.has-hover ? Theme.fill-hover : transparent;
-                tl := Text {
-                    text: round(TempoUi.tempo * 100) / 100 + "×";
-                    font-family: Theme.body-font; font-weight: 700; font-size: 13px;
-                    color: parent.changed ? Theme.accent : (tpa.has-hover ? Theme.text : Theme.dim);
-                }
-                tpa := TouchArea { mouse-cursor: pointer; clicked => { tempo-menu.show(); } }
-                tempo-menu := PopupWindow {
-                    width: 260px;
-                    height: tm-col.preferred-height;
-                    x: parent.width - self.width;
-                    y: -self.height - 10px;
-                    close-policy: close-on-click-outside;
-                    Rectangle {
-                        border-radius: Grid.item-radius;
-                        background: Theme.menu;
-                        border-color: Theme.panel-border;
-                        border-width: 1px;
-                        drop-shadow-blur: 16px;
-                        drop-shadow-color: #00000060;
-                    }
-                    tm-col := VerticalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-                        Text { text: "Темп и тон"; font-family: Theme.body-font; font-weight: 700; font-size: 15px; color: Theme.text; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: "Темп"; font-family: Theme.body-font; font-size: 14px; color: Theme.dim; vertical-alignment: center; horizontal-stretch: 1; }
-                            IconButton { icon: Icons.minus; size: 30px; icon-size: 14px; filled: true; clicked => { TempoUi.set(TempoUi.tempo - 0.05, TempoUi.pitch); } }
-                            Text { text: round(TempoUi.tempo * 100) / 100 + "×"; min-width: 52px; horizontal-alignment: center; font-family: Theme.body-font; font-weight: 700; font-size: 15px; color: Theme.text; vertical-alignment: center; }
-                            IconButton { icon: Icons.plus; size: 30px; icon-size: 14px; filled: true; clicked => { TempoUi.set(TempoUi.tempo + 0.05, TempoUi.pitch); } }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: "Тон"; font-family: Theme.body-font; font-size: 14px; color: Theme.dim; vertical-alignment: center; horizontal-stretch: 1; }
-                            IconButton { icon: Icons.minus; size: 30px; icon-size: 14px; filled: true; clicked => { TempoUi.set(TempoUi.tempo, TempoUi.pitch - 1); } }
-                            Text { text: (TempoUi.pitch > 0 ? "+" : "") + TempoUi.pitch; min-width: 52px; horizontal-alignment: center; font-family: Theme.body-font; font-weight: 700; font-size: 15px; color: Theme.text; vertical-alignment: center; }
-                            IconButton { icon: Icons.plus; size: 30px; icon-size: 14px; filled: true; clicked => { TempoUi.set(TempoUi.tempo, TempoUi.pitch + 1); } }
-                        }
-                        HorizontalLayout {
-                            alignment: end;
-                            Pill { label: "Сбросить"; clicked => { TempoUi.set(1, 0); } }
-                        }
-                    }
-                }
-            }
-        }
-        Middle {
-            Rectangle {
-                width: sl-btn.width;
-                height: sl-btn.height;
-                sl-btn := HintButton { hint: "Таймер сна"; icon: Icons.zzz; active: root.sleep-on; active-color: Theme.accent; clicked => { sleep-menu.show(); } }
-                sleep-menu := PopupWindow {
-                    width: 250px;
-                    height: sm-col.preferred-height;
-                    x: sl-btn.width - self.width;
-                    y: -self.height - 10px;
-                    Rectangle {
-                        border-radius: Grid.item-radius;
-                        background: Theme.menu;
-                        border-color: Theme.panel-border;
-                        border-width: 1px;
-                        drop-shadow-blur: 16px;
-                        drop-shadow-color: #00000060;
-                    }
-                    sm-col := VerticalLayout {
-                        padding: 6px;
-                        spacing: 2px;
-                        HorizontalLayout { padding-left: 10px; Text { height: 30px; text: "Таймер сна"; font-family: Theme.heading-font; font-weight: 700; font-size: 14px; color: Theme.text; vertical-alignment: center; } }
-                        ActionRow { icon: Icons.clock; label: "15 минут"; clicked => { root.sleep-set(15); } }
-                        ActionRow { icon: Icons.clock; label: "30 минут"; clicked => { root.sleep-set(30); } }
-                        ActionRow { icon: Icons.clock; label: "45 минут"; clicked => { root.sleep-set(45); } }
-                        ActionRow { icon: Icons.clock; label: "1 час"; clicked => { root.sleep-set(60); } }
-                        ActionRow { icon: Icons.clock; label: "1,5 часа"; clicked => { root.sleep-set(90); } }
-                        ActionRow { icon: Icons.track-next; label: "В конце трека"; clicked => { root.sleep-set(-1); } }
-                        HLine { }
-                        ActionRow { label: "Плавное затухание"; checked: root.sleep-fade; clicked => { root.sleep-option("fade"); } }
-                        ActionRow { label: "Дождаться конца трека"; checked: root.sleep-after; clicked => { root.sleep-option("after"); } }
-                        if root.sleep-on: HLine { }
-                        if root.sleep-on: ActionRow { icon: Icons.x; label: "Выключить таймер"; clicked => { root.sleep-set(0); } }
-                    }
-                }
-            }
-        }
         Middle { HintButton { hint: "Текст трека"; icon: Icons.microphone; active: root.lyrics-open; active-color: Theme.accent; clicked => { root.toggle-lyrics(); } } }
         Middle { HintButton { hint: "Очередь"; icon: Icons.list; active: root.queue-open; active-color: Theme.accent; clicked => { root.toggle-queue(); } } }
         Middle { HintButton { hint: "Боковая панель"; icon: Icons.layout-right; active: root.right-panel-open; active-color: Theme.accent; clicked => { root.toggle-right-panel(); } } }
@@ -6029,12 +5984,6 @@ export component MainWindow inherits Window {
     callback set-account-tab(string, bool);
     callback set-theme(string);
     callback set-day(bool);
-    in property <bool> sleep-on;
-    in property <string> sleep-label;
-    in-out property <bool> sleep-fade;
-    in-out property <bool> sleep-after;
-    callback sleep-set(int);
-    callback sleep-option(string);
     in-out property <bool> queue-open;
     in-out property <bool> lyrics-open;
     in-out property <bool> right-panel-open: true;
@@ -6583,12 +6532,6 @@ export component MainWindow inherits Window {
                     playing: root.playing;
                     day: root.day-theme;
                     set-day(v) => { root.set-day(v); }
-                    sleep-on: root.sleep-on;
-                    sleep-label: root.sleep-label;
-                    sleep-fade: root.sleep-fade;
-                    sleep-after: root.sleep-after;
-                    sleep-set(m) => { root.sleep-set(m); }
-                    sleep-option(o) => { root.sleep-option(o); }
                     queue-open: root.queue-open;
                     toggle-queue => { root.queue-open = !root.queue-open; root.queue-toggled(); }
                     lyrics-open: root.lyrics-open;

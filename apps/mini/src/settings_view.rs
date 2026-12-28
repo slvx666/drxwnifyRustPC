@@ -482,7 +482,7 @@ const SEARCH_LINKS: &[(i32, &str, &str, &str)] = &[
         1,
         "Звук",
         "Эквалайзер, баланс, кроссфейд и второй выход",
-        "кабель громкость устройство дисторшн тишина нормализация звук eq каналы equalizer audio sound balance crossfade output",
+        "таймер сна темп тон скорость воспроизведение sleep timer pitch tempo speed кабель громкость устройство дисторшн тишина нормализация звук eq каналы equalizer audio sound balance crossfade output",
     ),
     (
         3,
