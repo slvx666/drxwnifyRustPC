@@ -13,6 +13,43 @@ pub mod setup;
 #[cfg(windows)]
 mod windows_impl;
 
+/// Cumulative process and calling-thread CPU time, in Windows 100 ns units.
+#[cfg(windows)]
+pub fn cpu_ticks() -> Option<(u64, u64)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes,
+    };
+    fn ticks(t: FILETIME) -> u64 {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: pseudo-handles belong to the caller, all four outputs are distinct and live.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+        .ok()?;
+        let process = ticks(kernel) + ticks(user);
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+        .ok()?;
+        Some((process, ticks(kernel) + ticks(user)))
+    }
+}
+
 /// What the OS asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlatformEvent {

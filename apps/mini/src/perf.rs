@@ -125,7 +125,38 @@ fn slow_line(name: &str, took: Duration) {
         "{secs} slow page {name}: {:.0} ms [{steps}]",
         took.as_secs_f64() * 1000.0
     );
-    log(&line);
+    profile_line(&line);
+}
+
+#[cfg(windows)]
+pub fn watch_cpu(ui: &crate::MainWindow) -> slint::Timer {
+    use slint::ComponentHandle;
+    let timer = slint::Timer::default();
+    let weak = ui.as_weak();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    let previous = std::cell::Cell::new(None);
+    timer.start(slint::TimerMode::Repeated, Duration::from_secs(5), move || {
+        let Some((process, thread)) = drx_platform::cpu_ticks() else { return };
+        let now = Instant::now();
+        let Some((at, p, t)) = previous.replace(Some((now, process, thread))) else { return };
+        let elapsed = now.duration_since(at).as_secs_f64();
+        let scale = 100.0 / (elapsed.max(0.001) * cores * 10_000_000.0);
+        let cpu = process.saturating_sub(p) as f64 * scale;
+        if cpu < 5.0 { return; }
+        let Some(ui) = weak.upgrade() else { return };
+        let main = thread.saturating_sub(t) as f64 * scale;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs();
+        profile_line(&format!(
+            "{secs} cpu={cpu:.1}% ui={main:.1}% span={elapsed:.1}s playing={} minimized={} friends={}",
+            ui.get_playing(), ui.window().is_minimized(), ui.get_view_friends()
+        ));
+    });
+    timer
+}
+
+fn profile_line(line: &str) {
+    log(line);
     let Some(path) = SLOW_LOG.lock().expect("perf").clone() else {
         return;
     };

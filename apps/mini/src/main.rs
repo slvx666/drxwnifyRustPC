@@ -1616,6 +1616,8 @@ fn main() {
             Err(message) => backup_ui::failed(&ui, message),
         }
     }
+    #[cfg(windows)]
+    let _cpu_watch = perf::watch_cpu(&ui);
     perf::start_tour(&ui, &app);
     ui.run().expect("run UI");
     app.save_queue();
